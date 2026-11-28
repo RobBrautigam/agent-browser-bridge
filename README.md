@@ -416,10 +416,12 @@ none, so they are aged by when they were last shown.
 
 `browser_discard_tab` puts one background tab to sleep: the page leaves
 memory, the tab keeps its place, and it loads again when shown. It refuses a
-window's active tab, a tab playing sound and a tab marked not to be discarded,
-and it never lets the browser pick the tab. Unsaved input in the page is lost,
-so send only a tab nobody has typed into. The browser may renew the tab's
-handle; the answer carries the new one.
+window's active tab, a tab playing sound or whose sound state cannot be read,
+and a tab marked not to be discarded, and it never lets the browser pick the
+tab. Pass `expectLastAccessed` from the listing you planned from, and a tab
+shown since is refused. Unsaved input in the page is lost, so send only a tab
+nobody has typed into. The browser may renew the tab's handle; the answer
+carries the new one.
 
 ### Tab groups
 

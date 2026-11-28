@@ -39,7 +39,7 @@ import {
 } from './protocol.js'
 import { buildSnapshot, clearSnapshot, resolveRef, snapshotMeta } from './snapshot.js'
 import * as inject from './inject.js'
-import { sortWindowsByAge } from './tab-ages.js'
+import { onTabRenewed, sortWindowsByAge } from './tab-ages.js'
 import * as tabGroups from './tab-groups.js'
 
 /** CDP version pinned for chrome.debugger.attach. */
@@ -686,12 +686,33 @@ async function discardTab(args) {
   if (tab.active) {
     throw new OpError(ERR.BAD_REQUEST, `Refusing to discard tab ${tabId}: it is the active tab of its window, the one a person sees there.`)
   }
-  if (tab.audible) throw new OpError(ERR.BAD_REQUEST, `Refusing to discard tab ${tabId}: it is playing sound.`)
+  // A missing sound state is refused too: the browser's Tab type makes it optional.
+  if (tab.audible !== false) {
+    throw new OpError(ERR.BAD_REQUEST, `Refusing to discard tab ${tabId}: it is playing sound, or its sound state cannot be read.`)
+  }
   if (tab.autoDiscardable === false) {
     throw new OpError(ERR.BAD_REQUEST, `Refusing to discard tab ${tabId}: it is marked not to be discarded.`)
   }
-  if (tab.discarded) {
-    return { ok: true, [RAW_TAB_ID_FIELD]: tabId, windowId: tab.windowId, discarded: true, already: true, replaced: false }
+  // A caller that planned from an earlier read names the last-shown time it read: a tab shown since may hold
+  // what a person typed, and is left awake.
+  const expect = args ? args.expectLastAccessed : undefined
+  if (expect !== undefined && expect !== null) {
+    if (!Number.isFinite(expect)) throw new OpError(ERR.BAD_REQUEST, '"expectLastAccessed" must be a number of epoch milliseconds.')
+    if (!Number.isFinite(tab.lastAccessed) || Math.round(tab.lastAccessed) !== Math.round(expect)) {
+      throw new OpError(ERR.BAD_REQUEST, `Refusing to discard tab ${tabId}: it was shown since the read the caller planned from.`)
+    }
+  }
+  // Asleep already: discarded, or restored by the browser and never loaded (no page in memory).
+  if (tab.discarded || tab.status === 'unloaded') {
+    return {
+      ok: true,
+      [RAW_TAB_ID_FIELD]: tabId,
+      windowId: tab.windowId,
+      discarded: !!tab.discarded,
+      unloaded: tab.status === 'unloaded',
+      already: true,
+      replaced: false,
+    }
   }
   let after
   try {
@@ -705,6 +726,11 @@ async function discardTab(args) {
   // The old id's element refs point into a page that is gone.
   await clearSnapshot(tabId)
   const newId = Number.isInteger(after.id) ? after.id : tabId
+  if (newId !== tabId) {
+    // What this extension keeps by tab id follows the tab to its new id: its open time and its opened-here mark.
+    await onTabRenewed(tabId, newId)
+    await renewOpened(tabId, newId)
+  }
   return { ok: true, [RAW_TAB_ID_FIELD]: newId, windowId: after.windowId, discarded: true, already: false, replaced: newId !== tabId }
 }
 
@@ -1102,6 +1128,20 @@ async function rememberOpened(tabId, url) {
     ledger = {}
   }
   ledger[String(tabId)] = url
+  await writeOpenedLedger(ledger)
+}
+
+async function renewOpened(oldId, newId) {
+  let ledger = {}
+  try {
+    const stored = await chrome.storage.session.get(OPENED_KEY)
+    ledger = stored && stored[OPENED_KEY] ? stored[OPENED_KEY] : {}
+  } catch (_err) {
+    return
+  }
+  if (!(String(oldId) in ledger)) return
+  ledger[String(newId)] = ledger[String(oldId)]
+  delete ledger[String(oldId)]
   await writeOpenedLedger(ledger)
 }
 
