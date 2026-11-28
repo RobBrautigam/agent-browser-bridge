@@ -330,6 +330,17 @@ point of the tier:
   rules above (nothing closes, navigates or changes window) and undone by
   dragging. List groups in the profile you act on.
 
+`browser_discard_tab` is WRITE tier too: audited, refused while the panic
+switch is on, no arm. It unloads one named tab's page and keeps the tab in its
+place; the browser loads it again when it is shown. It always names a tab, so
+the browser's own "discard the least important tab" path is never reached, and
+it refuses a window's active tab, a tab playing sound or whose sound state
+cannot be read, and a tab marked not to be discarded. What it cannot see is
+unsaved input: a form typed into and not sent is lost when the page unloads, so
+a caller sends only a tab it knows nobody has typed into since the page loaded,
+and passes the `lastAccessed` it planned from as `expectLastAccessed`, so a tab
+shown since the caller's read is refused in the same step that would discard it.
+
 `scripts/group-tabs.mjs` narrows this further: its client refuses every
 operation except list, group, update and move, refuses raw tab ids, and so
 cannot ungroup, close or navigate even if the script itself were wrong. A plan

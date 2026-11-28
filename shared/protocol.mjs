@@ -112,6 +112,7 @@ export const OPS = Object.freeze({
   OPEN_OR_FOCUS: 'openOrFocus',
   CLOSE_TAB: 'closeTab',
   ACTIVATE_TAB: 'activateTab',
+  DISCARD_TAB: 'discardTab',
   CLICK: 'click',
   FILL: 'fill',
   PRESS_KEYS: 'pressKeys',
@@ -192,6 +193,14 @@ export const OP_TIER = Object.freeze({
   [OPS.UNGROUP_TABS]: TIER.WRITE,
   [OPS.GATHER_GROUP]: TIER.WRITE,
 
+  // Puts one named background tab to sleep: its page leaves memory and the tab
+  // stays in the strip, reloading when it is next shown. WRITE because a page
+  // with unsaved input loses it, so it is audited and the panic switch refuses
+  // it. What bounds it is the extension's refusals: a tab id is required (the
+  // browser's own call with no id picks a tab itself), and a window's active
+  // tab, a tab playing sound, and a tab it cannot read are refused.
+  [OPS.DISCARD_TAB]: TIER.WRITE,
+
   [OPS.EVAL_JS]: TIER.ARMED,
   // Sets a page's file input from a file on this machine: the one way local
   // bytes leave through a page. ARMED, so it runs only inside the window a
@@ -246,6 +255,7 @@ export const BROWSER_OPS = Object.freeze([
   OPS.MOVE_GROUP,
   OPS.UNGROUP_TABS,
   OPS.GATHER_GROUP,
+  OPS.DISCARD_TAB,
 ])
 
 /** Operations the broker answers itself, without touching a browser. */

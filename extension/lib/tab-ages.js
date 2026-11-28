@@ -73,6 +73,20 @@ export function recordOpened(ledger, tab, now) {
 }
 
 /**
+ * Carry a tab's entry to the id the browser gave it in place of the old one
+ * (Brave renews a tab's id when it discards it). Nothing else changes; a tab
+ * with no entry stays without one.
+ */
+export function renewTab(ledger, oldId, newId) {
+  const from = String(oldId)
+  const to = String(newId)
+  if (from === to || !ledger[from]) return ledger
+  const next = { ...ledger, [to]: ledger[from] }
+  delete next[from]
+  return next
+}
+
+/**
  * Forget a closed tab, unless its window was closing with it. A window closing
  * is also what a browser quitting looks like, and those are exactly the
  * entries the next session's re-key needs.
@@ -312,6 +326,10 @@ export function ensureAgesSession() {
 
 export function onTabCreated(tab) {
   return withLedger((ledger) => recordOpened(ledger, tab, Date.now()))
+}
+
+export function onTabRenewed(oldId, newId) {
+  return withLedger((ledger) => renewTab(ledger, oldId, newId))
 }
 
 export function onTabRemoved(tabId, removeInfo) {

@@ -336,6 +336,9 @@ test('the WRITE tier is exactly the ops that change something and need no arm', 
     // The one way a group changes window, opt-in and named for it: every
     // group of one title is brought into one window and folded into one.
     OPS.GATHER_GROUP,
+    // Puts one named background tab to sleep. WRITE so it is audited and the
+    // panic switch refuses it; the op refuses an active or audible tab.
+    OPS.DISCARD_TAB,
   ]
   for (const op of expectedWrite) {
     assert.equal(OP_TIER[op], TIER.WRITE, `${op} must be a write op`)
@@ -372,7 +375,7 @@ test('control and housekeeping ops are META and never reach a page', () => {
 /* 5. The routing partition: who EXECUTES an op                                */
 /* -------------------------------------------------------------------------- */
 
-test('BROWSER_OPS is exactly the twenty-three ops that cross into the extension', () => {
+test('BROWSER_OPS is exactly the twenty-four ops that cross into the extension', () => {
   // Pinned as a literal list rather than derived from OP_TIER. The first build
   // derived it as "not META, plus SET_LABEL", which quietly made the META tier
   // mean two different things. Tier answers "what policy applies"; this answers
@@ -382,6 +385,7 @@ test('BROWSER_OPS is exactly the twenty-three ops that cross into the extension'
     OPS.ACTIVATE_TAB,
     OPS.CLICK,
     OPS.CLOSE_TAB,
+    OPS.DISCARD_TAB,
     OPS.EVAL_JS,
     OPS.FILL,
     OPS.GATHER_GROUP,
@@ -403,7 +407,7 @@ test('BROWSER_OPS is exactly the twenty-three ops that cross into the extension'
     OPS.UPLOAD_FILE,
     OPS.WAIT_FOR,
   ].sort())
-  assert.equal(BROWSER_OPS.length, 23)
+  assert.equal(BROWSER_OPS.length, 24)
   assert.ok(Object.isFrozen(BROWSER_OPS))
 })
 

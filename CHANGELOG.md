@@ -11,6 +11,28 @@ replaces the one-time steps in the earlier entries.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-11-27
+
+One background tab can be put to sleep by name.
+
+### Added
+
+- **`browser_discard_tab`** and the `discardTab` op (WRITE tier: audited,
+  refused while the panic switch is on, no arm). It unloads one named tab's
+  page with `chrome.tabs.discard` and keeps the tab in its place; the browser
+  loads it again when it is shown. A tab is required, so the browser's own
+  "discard the least important tab" path is never reached. It refuses a
+  window's active tab, a tab playing sound or whose sound state cannot be
+  read, and a tab marked `autoDiscardable: false`. A caller that planned from
+  an earlier listing may pass that listing's `expectLastAccessed`, and a tab
+  shown since is refused. A tab already discarded, or restored by the browser
+  and never loaded, is answered `already: true` with no call to the browser,
+  and a discard the browser declines is an error. The browser may give the
+  tab a new id; the answer carries it as a fresh handle, with
+  `replaced: true`, and the tab's recorded open time and its opened-here mark
+  move to the new id. It cannot see unsaved input in the page, so the tool's
+  description tells a caller to send only a tab nobody has typed into.
+
 ### Changed
 
 - Internal cleanup, with no change in what any tool, script or installer
@@ -49,6 +71,11 @@ replaces the one-time steps in the earlier entries.
   rule list, the host count, the OAuth grant words and what CI runs on
   Linux. A new test, `test/contributing-gate-list.test.mjs`, fails when a
   gate rule has no bullet in CONTRIBUTING.md's list.
+
+### Upgrading
+
+- A pull, then `browser_reload_extension` for each profile, reaches the
+  extension; restart the broker and the MCP server for the new tool.
 
 ## [1.5.0] - 2026-11-02
 

@@ -528,6 +528,30 @@ function registerWriteTools(server) {
 
   tool(
     server,
+    'browser_discard_tab',
+    {
+      title: 'Put a tab to sleep',
+      description:
+        'Discard one background tab: its page leaves memory, the tab stays where it is, and the browser loads it again when it is next shown. Refused for the active tab of any window, a tab playing sound, and a tab marked not to be discarded. Any unsaved input in the page (a form typed into and not sent) is lost, so do not send a tab whose page someone may have typed into. The browser may give the tab a new handle; the answer carries it, and browser_list_tabs finds the tab by its address. A caller that planned from an earlier listing passes that listing\'s lastAccessed as `expectLastAccessed`, and a tab shown since is refused.',
+      inputSchema: z.object({
+        profile: profileArg,
+        tab: tabArg,
+        expectLastAccessed: z
+          .number()
+          .optional()
+          .describe("The tab's lastAccessed from the listing the caller planned from; the discard is refused if the tab was shown since."),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ profile, tab, expectLastAccessed }) => {
+      const result = await client.request({ op: OPS.DISCARD_TAB, profile, args: { tab, expectLastAccessed } })
+      const summary = result?.already ? `${tab} in ${profile} was already asleep.` : `Put ${tab} in ${profile} to sleep.`
+      return shape.renderAction(summary, result)
+    }
+  )
+
+  tool(
+    server,
     'browser_click',
     {
       title: 'Click an element',
