@@ -396,7 +396,7 @@ landing on whatever tab now holds that number.
 | Tier | Tools | Policy |
 |---|---|---|
 | Read | `browser_list_profiles`, `browser_list_tabs`, `browser_list_groups`, `browser_read_page`, `browser_screenshot`, `browser_scroll`, `bridge_status` | always allowed |
-| Write | `browser_navigate`, `browser_open_tab`, `browser_open_or_focus`, `browser_close_tab`, `browser_activate_tab`, `browser_click`, `browser_fill`, `browser_press_keys`, `browser_wait_for`, `browser_sort_window`, `browser_group_tabs`, `browser_update_group`, `browser_move_group`, `browser_ungroup_tabs`, `browser_gather_group`, `browser_reload_extension` | allowed, always audited |
+| Write | `browser_navigate`, `browser_open_tab`, `browser_open_or_focus`, `browser_close_tab`, `browser_activate_tab`, `browser_discard_tab`, `browser_click`, `browser_fill`, `browser_press_keys`, `browser_wait_for`, `browser_sort_window`, `browser_group_tabs`, `browser_update_group`, `browser_move_group`, `browser_ungroup_tabs`, `browser_gather_group`, `browser_reload_extension` | allowed, always audited |
 | Armed | `browser_eval_js`, `browser_upload_file` | refused unless that profile is armed; see What arm does. An upload also needs the upload folder; see Uploading a file |
 | Control | `bridge_arm`, `bridge_panic` | |
 
@@ -413,6 +413,13 @@ Pinned tabs stay put and a tab group moves as one block, placed by its oldest
 tab. The popup has the same two buttons. A tab's age is the open time the
 extension recorded when the tab was created; tabs opened before 1.1.0 have
 none, so they are aged by when they were last shown.
+
+`browser_discard_tab` puts one background tab to sleep: the page leaves
+memory, the tab keeps its place, and it loads again when shown. It refuses a
+window's active tab, a tab playing sound and a tab marked not to be discarded,
+and it never lets the browser pick the tab. Unsaved input in the page is lost,
+so send only a tab nobody has typed into. The browser may renew the tab's
+handle; the answer carries the new one.
 
 ### Tab groups
 

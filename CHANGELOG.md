@@ -11,6 +11,30 @@ replaces the one-time steps in the earlier entries.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-11-28
+
+One background tab can be put to sleep by name.
+
+### Added
+
+- **`browser_discard_tab`** and the `discardTab` op (WRITE tier: audited,
+  refused while the panic switch is on, no arm). It unloads one named tab's
+  page with `chrome.tabs.discard` and keeps the tab in its place; the browser
+  loads it again when it is shown. A tab is required, so the browser's own
+  "discard the least important tab" path is never reached. It refuses a
+  window's active tab, a tab playing sound and a tab marked
+  `autoDiscardable: false`, answers a tab already discarded with
+  `already: true` and no second call, and reports a discard the browser
+  declines as an error. The browser may give the tab a new id; the answer
+  carries it as a fresh handle, with `replaced: true`. It cannot see unsaved
+  input in the page, so the tool's description tells a caller to send only a
+  tab nobody has typed into.
+
+### Upgrading
+
+- A pull, then `browser_reload_extension` for each profile, reaches the
+  extension; restart the broker and the MCP server for the new tool.
+
 ### Changed
 
 - Internal cleanup, with no change in what any tool, script or installer

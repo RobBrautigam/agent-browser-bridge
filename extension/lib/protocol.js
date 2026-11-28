@@ -134,6 +134,7 @@ export const OPS = Object.freeze({
   OPEN_OR_FOCUS: 'openOrFocus',
   CLOSE_TAB: 'closeTab',
   ACTIVATE_TAB: 'activateTab',
+  DISCARD_TAB: 'discardTab',
   CLICK: 'click',
   FILL: 'fill',
   PRESS_KEYS: 'pressKeys',
@@ -201,6 +202,9 @@ export const OP_TIER = Object.freeze({
   [OPS.UNGROUP_TABS]: TIER.WRITE,
   [OPS.GATHER_GROUP]: TIER.WRITE,
 
+  // One named background tab put to sleep. See the contract.
+  [OPS.DISCARD_TAB]: TIER.WRITE,
+
   [OPS.EVAL_JS]: TIER.ARMED,
   // Sets a page's file input from a file on this machine: the one way local
   // bytes leave through a page. ARMED, so it runs only inside the window a
@@ -252,6 +256,7 @@ export const BROWSER_OPS = Object.freeze([
   OPS.MOVE_GROUP,
   OPS.UNGROUP_TABS,
   OPS.GATHER_GROUP,
+  OPS.DISCARD_TAB,
 ])
 
 /** Operations the broker answers itself, without touching a browser. */
