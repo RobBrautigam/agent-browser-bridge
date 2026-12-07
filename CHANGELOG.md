@@ -11,6 +11,29 @@ replaces the one-time steps in the earlier entries.
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-07
+
+A version raise with no change in code, so that a profile still serving code
+from before `discardTab` takes the 1.6.0 code on one reload command.
+
+### Fixed
+
+- A profile can report version 1.6.0 and still answer `discardTab` as an
+  unknown operation. `reload-extension` reloads only a profile whose reported
+  version differs from the install folder's manifest, so it skipped every such
+  profile as `already running 1.6.0`, and only a Reload click on each
+  profile's extensions page card reached the code. With the manifest at 1.6.1,
+  every profile below it reads as behind and one
+  `node scripts/reload-extension.mjs --all` reloads it. No tool, script or
+  installer changes what it does.
+
+### Upgrading
+
+- A pull, then `node scripts/reload-extension.mjs --all`. To confirm a
+  profile serves the op, send `discardTab` with no tab: a profile with the
+  code refuses it as a bad request ("tab" is required), one without it as an
+  unknown operation. No tab is touched either way.
+
 ## [1.6.0] - 2026-11-27
 
 One background tab can be put to sleep by name.
