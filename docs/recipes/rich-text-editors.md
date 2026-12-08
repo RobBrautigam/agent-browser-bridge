@@ -117,9 +117,11 @@ Kept, with no attributes except the three noted: `h1` to `h6`, `p`, `div`,
 `tr`, `th` and `td` (`colspan`, `rowspan`), `caption`.
 
 Dropped with their content, up to their end tag: `script`, `style`, frames,
-`object`, `template`, `noscript`, form controls, `svg`, `math`, media. One
-that is void (`embed`), self-closed (`<svg/>`) or never closed goes alone, and
-what follows it is kept as usual. Any other tag
+`object`, `template`, `noscript`, form controls, `svg`, `math`, media.
+`script`, `style`, `textarea` and the other raw text elements, never closed,
+take the rest of the input with them, as a browser reads them. A void one
+(`embed`), a self-closed `<svg/>` or `<math/>`, or any other one never closed
+goes alone, and what follows it is kept as usual. Any other tag
 (`span`, `font`, `img`) is dropped and its text kept. No `class`, `style`,
 `id`, event handler or data attribute reaches the page, and no image, so the
 insert makes the page fetch nothing.

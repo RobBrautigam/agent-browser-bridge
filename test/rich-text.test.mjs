@@ -487,6 +487,21 @@ test('a void, self-closed or unclosed dropped tag goes alone and never takes the
   assert.equal(gone.dropped, 2)
 })
 
+test('script, style and other raw text never become document text, self-closed or never closed', () => {
+  for (const html of [
+    '<p>a</p><script/>fetch("/x")</script><p>b</p>',
+    '<p>a</p><script>alert(1)',
+    '<p>a</p><style>p{color:red}<p>b</p>',
+    '<p>a</p><textarea>secret<p>b</p>',
+    '<p>a</p><select/>picked</select><p>b</p>',
+  ]) {
+    const out = shared.sanitizeRichHtml(html)
+    assert.doesNotMatch(out.html + out.text, /fetch|alert|color|secret|picked/, html)
+    assert.match(out.html, /^<p>a<\/p>/, html)
+    assert.deepEqual(mirror.sanitizeRichHtml(html), out)
+  }
+})
+
 test('a kept link is written as the browser reads it, not rewritten', () => {
   assert.equal(shared.richSafeHref('mailto:a@b.com?subject=Contract review'), 'mailto:a@b.com?subject=Contract review')
   assert.equal(shared.richSafeHref('https://example.com/?a=1&copy=2&para=3'), 'https://example.com/?a=1&copy=2&para=3')
@@ -595,7 +610,7 @@ async function withPage({ active, selection }, fn) {
   const inside = { tagName: 'P', isContentEditable: true, parentElement: host }
   host.contains = (n) => n === host || n === inside || (n && n.parentElement === inside)
   const body = { tagName: 'BODY', isContentEditable: false, parentElement: null }
-  const doc = { body, documentElement: { tagName: 'HTML' }, activeElement: active === 'body' ? body : active === 'editor' ? host : active, querySelector: (sel) => (sel === '#editor' ? host : null) }
+  const doc = { body: active === 'editor-body' ? host : body, documentElement: { tagName: 'HTML' }, activeElement: active === 'body' ? body : active === 'editor' || active === 'editor-body' ? host : active, querySelector: (sel) => (sel === '#editor' ? host : null) }
   host.getRootNode = () => doc
   const sel = { rangeCount: 1, anchorNode: selection === 'editor' ? inside : body, focusNode: selection === 'editor' ? inside : body }
   doc.defaultView = { getSelection: () => sel }
@@ -632,6 +647,10 @@ test('the page function: a write is refused when focus or the selection has left
   await withPage({ active: 'editor', selection: 'editor' }, (pageRichText) => {
     assert.deepEqual(pageRichText({ phase: 'focus', selector: '#editor' }), { ok: true, inside: true, why: null })
   })
+  // An editor that is its frame's body (designMode, an iframe editor): focus on that body is focus in the editor.
+  await withPage({ active: 'editor-body', selection: 'editor' }, (pageRichText) => {
+    assert.deepEqual(pageRichText({ phase: 'focus', selector: '#editor' }), { ok: true, inside: true, why: null })
+  })
 })
 
 test('the request is timed for the typing it may need, and one too large for a frame is refused unsent', async () => {
@@ -644,7 +663,7 @@ test('the request is timed for the typing it may need, and one too large for a f
   const sent = []
   const client = { request: async (msg) => (sent.push(msg), { ok: true }) }
   const wide = String.fromCharCode(0x4e00).repeat(400_000)
-  await assert.rejects(insertHtml(client, { profile: 'w', tab: 't', html: '<p>x</p>', text: wide }), /at most/)
+  await assert.rejects(insertHtml(client, { profile: 'w', tab: 't', html: '<p>x</p>', text: wide }), (err) => err.code === ERR.BAD_REQUEST && /at most/.test(err.message))
   assert.equal(sent.length, 0)
 })
 

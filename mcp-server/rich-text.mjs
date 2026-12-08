@@ -11,7 +11,8 @@
  */
 
 import { MAX_TO_BROWSER_BYTES } from '../shared/framing.mjs'
-import { OPS, RICH_TEXT, TIMING, sanitizeRichHtml } from '../shared/protocol.mjs'
+import { ERR, OPS, RICH_TEXT, TIMING, sanitizeRichHtml } from '../shared/protocol.mjs'
+import { BridgeError } from './client.mjs'
 
 /** Room left in a frame for the envelope the broker adds around the arguments. */
 const FRAME_HEADROOM_BYTES = 16 * 1024
@@ -60,7 +61,8 @@ export async function insertHtml(client, params) {
   const request = insertHtmlRequest(params)
   const bytes = Buffer.byteLength(JSON.stringify(request.args), 'utf8')
   if (bytes > MAX_TO_BROWSER_BYTES - FRAME_HEADROOM_BYTES) {
-    throw new Error(
+    throw new BridgeError(
+      ERR.BAD_REQUEST,
       `This insert is ${bytes} bytes once encoded; one request carries at most ${MAX_TO_BROWSER_BYTES - FRAME_HEADROOM_BYTES}. Split the content into several inserts at "end".`
     )
   }

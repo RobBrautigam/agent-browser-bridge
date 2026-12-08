@@ -1625,8 +1625,10 @@ function richEmptyCounts() {
  * tokenizing difference from the browser's parser can change what is KEPT but
  * never let markup through. Comments, doctypes and processing instructions are
  * dropped; script, style, frames and the rest of DROP_WITH_CONTENT go with
- * their content up to their end tag; one that is void, self-closed or never
- * closed goes alone, so a stray tag never swallows the rest of the document.
+ * their content up to their end tag (script, style and the other raw text
+ * elements to the end of the input when never closed, as a browser reads
+ * them); a void one, a self-closed svg or math, or any other one never closed
+ * goes alone, so a stray tag never swallows the rest of the document.
  * Any other tag (span, font, img, input) is dropped and its text kept. No `img`
  * survives, so the insert can make the page fetch nothing.
  *
@@ -1654,6 +1656,7 @@ export function sanitizeRichHtml(input) {
   // where the read-back does not count bold; `counted` once it held text.
   const bolds = []
   const voidDrops = new Set(['embed', 'frame'])
+  const rawText = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript'])
   const src = input
   let i = 0
   let droppedCount = 0
@@ -1774,14 +1777,19 @@ export function sanitizeRichHtml(input) {
       continue
     }
     if (dropped.has(name)) {
-      // A void or self-closed one has no content to take; one never closed
-      // goes alone, and what follows it is read on as usual.
-      if (voidDrops.has(name) || selfClosed) continue
+      // A void one has no content, and "/>" closes only svg and math (HTML
+      // ignores it on its own elements). A raw text element never closed
+      // takes the rest of the input, as a browser reads it; any other one
+      // never closed goes alone, and what follows it is read on as usual.
+      if (voidDrops.has(name) || (selfClosed && (name === 'svg' || name === 'math'))) continue
       const re = new RegExp(`</${name}(?=[\\s/>])[^>]*>`, 'ig')
       re.lastIndex = i
       const m = re.exec(src)
       if (m) {
         i = m.index + m[0].length
+        droppedCount += 1
+      } else if (rawText.has(name)) {
+        i = src.length
         droppedCount += 1
       }
       continue

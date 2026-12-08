@@ -1080,7 +1080,8 @@ export function pageRichText(payload) {
   const focusLeft = (strict) => {
     let a = doc.activeElement
     for (let d = 0; a && a.shadowRoot && a.shadowRoot.activeElement && d < MAX_DEPTH; d++) a = a.shadowRoot.activeElement
-    const idle = !a || a === doc.body || a === doc.documentElement
+    // The body is "nothing focused" unless it is the editor itself (designMode, an iframe editor).
+    const idle = !a || ((a === doc.body || a === doc.documentElement) && a !== host && !host.contains(a))
     if (strict ? idle || (a !== host && !host.contains(a)) : !idle && a !== host && !host.contains(a)) return 'focus_elsewhere'
     if (strict && holder && document.activeElement !== holder) return 'focus_elsewhere'
     const s = selectionOf()
