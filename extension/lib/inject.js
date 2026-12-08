@@ -965,6 +965,279 @@ export function pageFocusSelect(payload) {
 }
 
 /**
+ * Formatted content into a rich text editor, and what the editor kept
+ * (fill mode "html"). One function, four phases, because the extension runs
+ * the steps apart and waits between them on its own clock (a background tab's
+ * timers are slowed to one a second, the service worker's are not):
+ *
+ *   probe  the target and what it is: the field the password guard judges,
+ *          whether it is editable, which editor family it looks like
+ *   place  focus the editor and put the caret (or the selection to replace)
+ *          where the insert goes; the counts before it
+ *   write  the insert itself, by `method`: "paste" dispatches a paste event
+ *          carrying a DataTransfer with text/html and text/plain, then, if no
+ *          editor took it, the beforeinput "insertFromPaste" a real paste
+ *          fires next; "insertHTML" runs document.execCommand
+ *   count  what the editor holds now
+ *
+ * The HTML arrives already reduced to the allowlist (sanitizeRichHtml in the
+ * contract): this function never sees the caller's markup. The target is the
+ * selector's element, or what has focus; `frame` names a same-origin frame of
+ * the top document to look in, and focus is followed into same-origin frames.
+ * A target that is not itself editable is replaced by the first editable
+ * region inside it, so the selector of an editor's wrapper works.
+ *
+ * Counts: headings by level, lists and items, paragraphs, bold runs (text
+ * whose computed weight is 600 or more, outside headings and table heads,
+ * counted once per outermost bold element) and visible characters.
+ */
+export function pageRichText(payload) {
+  const { phase = 'probe', selector = null, frame = null, method = 'paste', at = 'selection', html = '', text = '' } = payload || {}
+  const MAX_DEPTH = 16
+  const ZWSP = String.fromCharCode(0x200b)
+
+  let doc = document
+  if (frame) {
+    let holder = null
+    try {
+      holder = document.querySelector(frame)
+    } catch (_e) {
+      return { ok: false, reason: 'bad_selector', selector: frame }
+    }
+    if (!holder) return { ok: false, reason: 'not_found', selector: frame }
+    let inner = null
+    try {
+      inner = holder.contentDocument
+    } catch (_e) {
+      inner = null
+    }
+    if (!inner) return { ok: false, reason: 'frame_not_readable', selector: frame }
+    doc = inner
+  }
+
+  let el = null
+  if (selector) {
+    try {
+      el = doc.querySelector(selector)
+    } catch (_e) {
+      return { ok: false, reason: 'bad_selector', selector }
+    }
+    if (!el) return { ok: false, reason: 'not_found', selector }
+  } else {
+    el = doc.activeElement || null
+    for (let depth = 0; el && depth < MAX_DEPTH; depth++) {
+      if (el.shadowRoot && el.shadowRoot.activeElement) {
+        el = el.shadowRoot.activeElement
+        continue
+      }
+      const tag = String(el.tagName || '').toUpperCase()
+      if (tag !== 'IFRAME' && tag !== 'FRAME') break
+      let inner = null
+      try {
+        inner = el.contentDocument
+      } catch (_e) {
+        inner = null
+      }
+      if (!inner) return { ok: false, reason: 'focus_in_another_site_frame' }
+      doc = inner
+      el = inner.activeElement || null
+    }
+    if (!el) return { ok: false, reason: 'nothing_focused' }
+  }
+
+  if (!el.isContentEditable) {
+    let inner = null
+    try {
+      inner = el.querySelector('[contenteditable]:not([contenteditable="false"])')
+    } catch (_e) {
+      inner = null
+    }
+    if (inner && inner.isContentEditable) el = inner
+  }
+  const win = doc.defaultView || window
+  const editable = Boolean(el.isContentEditable)
+  let host = el
+  while (editable && host.parentElement && host.parentElement.isContentEditable) host = host.parentElement
+
+  const weight = (node) => {
+    try {
+      const w = String(win.getComputedStyle(node).fontWeight)
+      const n = Number(w)
+      if (Number.isFinite(n)) return n
+      return w === 'bold' || w === 'bolder' ? 700 : 400
+    } catch (_e) {
+      return 400
+    }
+  }
+  const count = (root) => {
+    const c = { h1: 0, h2: 0, h3: 0, h4: 0, h5: 0, h6: 0, headings: 0, ol: 0, ul: 0, li: 0, bold: 0, paragraphs: 0, chars: 0 }
+    const blocks = [root, ...root.querySelectorAll('h1,h2,h3,h4,h5,h6,ol,ul,li,p')]
+    for (const n of blocks) {
+      const t = String(n.tagName || '').toLowerCase()
+      if (/^h[1-6]$/.test(t)) {
+        c[t] += 1
+        c.headings += 1
+      } else if (t === 'ol' || t === 'ul' || t === 'li') c[t] += 1
+      else if (t === 'p') c.paragraphs += 1
+    }
+    const runs = new Set()
+    const walker = doc.createTreeWalker(root, 4) // NodeFilter.SHOW_TEXT
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const visible = String(node.nodeValue || '').replace(/\s/g, '').split(ZWSP).join('')
+      if (!visible) continue
+      c.chars += visible.length
+      const parent = node.parentElement
+      if (!parent || parent.closest('h1,h2,h3,h4,h5,h6,th') || weight(parent) < 600) continue
+      let top = parent
+      while (top !== root && top.parentElement && root.contains(top.parentElement) && weight(top.parentElement) >= 600) top = top.parentElement
+      runs.add(top)
+    }
+    c.bold = runs.size
+    return c
+  }
+
+  if (phase === 'probe') {
+    const attr = (name) => {
+      try {
+        const v = el.getAttribute(name)
+        return typeof v === 'string' ? v : ''
+      } catch (_e) {
+        return ''
+      }
+    }
+    const words = []
+    try {
+      for (const label of el.labels || []) words.push(label.textContent || '')
+    } catch (_e) {
+      /* an element with no labels collection */
+    }
+    words.push(attr('aria-label'), attr('placeholder'), attr('title'))
+    let url = ''
+    try {
+      url = String(doc.location.href)
+    } catch (_e) {
+      url = ''
+    }
+    const near = (sel) => {
+      try {
+        return Boolean(host.closest(sel) || host.querySelector(sel))
+      } catch (_e) {
+        return false
+      }
+    }
+    // Draft.js before Slate: both mark nodes with data keys, Draft.js with data-offset-key.
+    const FAMILIES = [
+      ['lexical', '[data-lexical-editor]'],
+      ['ckeditor5', '.ck-editor__editable'],
+      ['quill', '.ql-editor'],
+      ['draftjs', '.public-DraftEditor-content'],
+      ['slate', '[data-slate-editor], [data-slate-node], [data-key]'],
+      ['tiptap', '.tiptap'],
+      ['prosemirror', '.ProseMirror'],
+    ]
+    const found = editable ? FAMILIES.find(([, sel]) => near(sel)) : null
+    const family = editable ? (found ? found[0] : 'contenteditable') : null
+    return {
+      ok: true,
+      url,
+      editable,
+      family,
+      field: {
+        tag: String(el.tagName || '').toLowerCase(),
+        type: String(attr('type') || el.type || '').toLowerCase(),
+        autocomplete: attr('autocomplete'),
+        name: attr('name'),
+        id: attr('id'),
+        label: words.filter(Boolean).join(' ').replace(/\s+/g, ' ').trim().slice(0, 300),
+        opaque: false,
+        frame: false,
+      },
+    }
+  }
+
+  if (!editable) return { ok: false, reason: 'not_editable' }
+  if (phase === 'count') return { ok: true, after: count(host) }
+
+  if (phase === 'place') {
+    const sel = win.getSelection()
+    const had = sel && sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null
+    const inside = Boolean(had && host.contains(had.startContainer) && host.contains(had.endContainer))
+    try {
+      host.focus({ preventScroll: true })
+    } catch (_e) {
+      /* focus is best effort; the selection below is what the editor reads */
+    }
+    let range = null
+    if (at === 'selection' && inside) {
+      range = had
+    } else {
+      range = doc.createRange()
+      const texts = []
+      const walker = doc.createTreeWalker(el, 4)
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) if (node.nodeValue) texts.push(node)
+      if (at === 'replace') {
+        if (texts.length) {
+          range.setStart(texts[0], 0)
+          range.setEnd(texts[texts.length - 1], texts[texts.length - 1].nodeValue.length)
+        } else range.selectNodeContents(el)
+      } else if (texts.length) {
+        const last = texts[texts.length - 1]
+        range.setStart(last, last.nodeValue.length)
+        range.collapse(true)
+      } else {
+        range.selectNodeContents(el)
+        range.collapse(false)
+      }
+    }
+    try {
+      sel.removeAllRanges()
+      sel.addRange(range)
+    } catch (_e) {
+      return { ok: false, reason: 'selection_refused' }
+    }
+    const before = count(host)
+    return { ok: true, inside, before, target: el === host ? before : count(el) }
+  }
+
+  if (phase === 'write') {
+    const sel = win.getSelection()
+    const anchor = sel && sel.anchorNode ? (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement) : null
+    const target = anchor && host.contains(anchor) ? anchor : host
+    const out = { ok: true, method }
+    if (method === 'paste') {
+      const DT = win.DataTransfer || DataTransfer
+      const CE = win.ClipboardEvent || ClipboardEvent
+      const IE = win.InputEvent || InputEvent
+      const data = new DT()
+      data.setData('text/html', String(html))
+      data.setData('text/plain', String(text))
+      const paste = new CE('paste', { clipboardData: data, bubbles: true, cancelable: true, composed: true })
+      target.dispatchEvent(paste)
+      out.pasteTaken = paste.defaultPrevented
+      if (!paste.defaultPrevented) {
+        const before = new IE('beforeinput', { inputType: 'insertFromPaste', dataTransfer: data, bubbles: true, cancelable: true, composed: true })
+        target.dispatchEvent(before)
+        out.beforeInputTaken = before.defaultPrevented
+      }
+    } else if (method === 'insertHTML') {
+      let done = false
+      try {
+        done = Boolean(doc.execCommand('insertHTML', false, String(html)))
+      } catch (_e) {
+        done = false
+      }
+      out.execCommand = done
+    } else {
+      return { ok: false, reason: 'unknown_method' }
+    }
+    out.after = count(host)
+    return out
+  }
+
+  return { ok: false, reason: 'unknown_phase' }
+}
+
+/**
  * Put files into a page's file input: the guarded upload's last step.
  *
  * The bytes arrive as base64 under bare names, read by the broker from the one

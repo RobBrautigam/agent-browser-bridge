@@ -1794,3 +1794,329 @@ export function tokenVerdict(token, { now = Date.now(), claims = null, maxLifeti
   }
   return { ok: true, exp, iat }
 }
+
+/* -------------------------------------------------------------------------- */
+/* Formatted text into a rich text editor (fill mode "html")                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The words of fill mode "html": formatted content put into a rich text
+ * editor the way a person's paste would, and read back.
+ *
+ * It rides on the FILL op, a WRITE, rather than a new op: the broker passes a
+ * fill's arguments as they are (callerArgs drops only raw tab ids), so a
+ * broker already running serves it once the extension is reloaded. It sits
+ * with browser_fill rather than behind the arm rail with browser_eval_js
+ * because the caller runs no code: the HTML is rebuilt from the allowlist
+ * below before it reaches the page, the password guard runs with no grant,
+ * and the target must be inside an editable region.
+ *
+ * `AUTO_ORDER` is the order mode "auto" tries. It stops at the first method
+ * that changed the editor, formatted or not, because trying the next one after
+ * a method that landed would put the content in twice.
+ */
+export const RICH_TEXT = Object.freeze({
+  MODE: 'html',
+  METHODS: Object.freeze(['auto', 'paste', 'insertHTML', 'insertText']),
+  AUTO_ORDER: Object.freeze(['paste', 'insertHTML', 'insertText']),
+  AT: Object.freeze(['selection', 'end', 'replace']),
+  MAX_HTML_CHARS: 1_000_000,
+  MAX_TEXT_LINES: 5_000,
+  // Kept as they are, with no attributes but the three below.
+  TAGS: Object.freeze([
+    'p', 'div', 'br', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'ul', 'ol', 'li', 'blockquote', 'pre', 'code',
+    'strong', 'b', 'em', 'i', 'u', 's', 'strike', 'del', 'sub', 'sup', 'a',
+    'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'caption',
+  ]),
+  // Dropped with everything inside them.
+  DROP_WITH_CONTENT: Object.freeze([
+    'script', 'style', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet',
+    'noscript', 'noembed', 'noframes', 'template', 'textarea', 'select', 'option',
+    'title', 'head', 'svg', 'math', 'xmp', 'canvas', 'video', 'audio', 'picture',
+    'button', 'datalist', 'portal', 'fencedframe',
+  ]),
+  // `a` keeps an http, https or mailto `href`; a table cell its spans; a
+  // numbered list its start. Every other attribute goes: no class, style, id,
+  // event handler or data attribute reaches the page.
+  LINK_SCHEMES: Object.freeze(['http:', 'https:', 'mailto:']),
+  VOID: Object.freeze(['br', 'hr']),
+  // Read back from the editor and expected from the HTML: what a caller
+  // checks without a second read.
+  COUNTS: Object.freeze(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'headings', 'ol', 'ul', 'li', 'bold', 'paragraphs', 'chars']),
+})
+
+// Built from code points so this file stays ASCII (the gate forbids some of them typed).
+const RICH_CH = (code) => String.fromCharCode(code)
+const RICH_ENTITIES = Object.freeze({
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: RICH_CH(0xa0),
+  ndash: RICH_CH(0x2013), mdash: RICH_CH(0x2014), lsquo: RICH_CH(0x2018), rsquo: RICH_CH(0x2019),
+  ldquo: RICH_CH(0x201c), rdquo: RICH_CH(0x201d), hellip: RICH_CH(0x2026), bull: RICH_CH(0x2022),
+  middot: RICH_CH(0xb7), copy: RICH_CH(0xa9), reg: RICH_CH(0xae), trade: RICH_CH(0x2122),
+  euro: RICH_CH(0x20ac), pound: RICH_CH(0xa3), yen: RICH_CH(0xa5), cent: RICH_CH(0xa2),
+  deg: RICH_CH(0xb0), times: RICH_CH(0xd7), divide: RICH_CH(0xf7), sect: RICH_CH(0xa7), para: RICH_CH(0xb6),
+})
+
+// Control characters, spaces, zero-width marks and line separators: what a
+// browser ignores in a URL's scheme, so what a scheme check has to strip first.
+const RICH_URL_INVISIBLE = new RegExp(
+  '[' + RICH_CH(0) + '-' + RICH_CH(0x20) + RICH_CH(0x7f) + '-' + RICH_CH(0x9f) +
+    RICH_CH(0x200b) + '-' + RICH_CH(0x200f) + RICH_CH(0x2028) + RICH_CH(0x2029) + RICH_CH(0xfeff) + ']',
+  'g'
+)
+
+function richDecode(s) {
+  return String(s).replace(/&(#x[0-9a-f]{1,6}|#[0-9]{1,7}|[a-z][a-z0-9]{1,31});?/gi, (whole, body) => {
+    if (body[0] === '#') {
+      const code = body[1] === 'x' || body[1] === 'X' ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10)
+      if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return RICH_CH(0xfffd)
+      return String.fromCodePoint(code)
+    }
+    const named = RICH_ENTITIES[body.toLowerCase()]
+    return named === undefined ? whole : named
+  })
+}
+
+function richEscape(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
+/** The link a sanitized `a` may keep, or null: http, https or mailto only. */
+export function richSafeHref(raw) {
+  // What the browser would read: entities decoded, then every control
+  // character and space stripped, which is how "java&#x09;script:" hides.
+  const value = richDecode(raw).replace(RICH_URL_INVISIBLE, '')
+  const m = /^([a-z][a-z0-9+.-]*):/i.exec(value)
+  if (!m) return null
+  return RICH_TEXT.LINK_SCHEMES.includes(m[1].toLowerCase() + ':') ? value : null
+}
+
+function richEmptyCounts() {
+  const c = {}
+  for (const k of RICH_TEXT.COUNTS) c[k] = 0
+  return c
+}
+
+/**
+ * Formatted HTML reduced to the allowlist, rebuilt from its tokens.
+ *
+ * Nothing of the input is passed through as markup: every tag written out is
+ * one of RICH_TEXT.TAGS written by this function, every attribute one of the
+ * three it allows with its value escaped, and all text is escaped, so a
+ * tokenizing difference from the browser's parser can change what is KEPT but
+ * never let markup through. Comments, doctypes and processing instructions are
+ * dropped; script, style, frames and the rest of DROP_WITH_CONTENT go with
+ * their content; any other tag (span, font, img, input) is dropped and its
+ * text kept. No `img` survives, so the insert can make the page fetch nothing.
+ *
+ * @returns {{ok:true, html:string, text:string, counts:object}|{ok:false, reason:string}}
+ *   `text` is the plain text flavor of the same content (blocks on their own
+ *   lines, list items marked), and `counts` what an editor that kept the
+ *   formatting would show (RICH_TEXT.COUNTS).
+ */
+export function sanitizeRichHtml(input) {
+  if (typeof input !== 'string') return { ok: false, reason: 'not_a_string' }
+  if (input.length > RICH_TEXT.MAX_HTML_CHARS) return { ok: false, reason: 'too_large' }
+  const allowed = new Set(RICH_TEXT.TAGS)
+  const dropped = new Set(RICH_TEXT.DROP_WITH_CONTENT)
+  const voids = new Set(RICH_TEXT.VOID)
+  const blockEnd = new Set(['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'blockquote', 'pre', 'tr', 'caption', 'table', 'ul', 'ol'])
+  const counts = richEmptyCounts()
+  const out = []
+  const plain = []
+  const stack = []
+  const lists = []
+  const src = input
+  let i = 0
+
+  const addText = (raw) => {
+    if (!raw) return
+    const text = richDecode(raw).split(RICH_CH(0)).join('')
+    if (!text) return
+    out.push(richEscape(text))
+    plain.push(text)
+    counts.chars += text.replace(/\s/g, '').split(RICH_CH(0x200b)).join('').length
+  }
+  // A block starts and ends on a line of its own, and never adds a blank one.
+  const lineBreak = () => {
+    if (plain.length && !plain[plain.length - 1].endsWith('\n')) plain.push('\n')
+  }
+  const close = (name) => {
+    out.push(`</${name}>`)
+    if (blockEnd.has(name)) lineBreak()
+    if (name === 'ol' || name === 'ul') lists.pop()
+  }
+
+  while (i < src.length) {
+    const lt = src.indexOf('<', i)
+    if (lt < 0) {
+      addText(src.slice(i))
+      break
+    }
+    if (lt > i) addText(src.slice(i, lt))
+    i = lt
+    const next = src[i + 1] || ''
+    if (src.startsWith('<!--', i)) {
+      const end = src.indexOf('-->', i + 4)
+      i = end < 0 ? src.length : end + 3
+      continue
+    }
+    if (next === '!' || next === '?' || (next === '/' && !/[a-z]/i.test(src[i + 2] || ''))) {
+      const end = src.indexOf('>', i + 2)
+      i = end < 0 ? src.length : end + 1
+      continue
+    }
+    const closing = next === '/'
+    const nameAt = closing ? i + 2 : i + 1
+    if (!/[a-z]/i.test(src[nameAt] || '')) {
+      addText('<')
+      i += 1
+      continue
+    }
+    // The tag: its name, then attributes up to the '>' that is not in quotes.
+    let j = nameAt
+    while (j < src.length && !/[\s/>]/.test(src[j])) j++
+    const name = src.slice(nameAt, j).toLowerCase()
+    const attrs = []
+    let complete = false
+    while (j < src.length) {
+      const ch = src[j]
+      if (ch === '>') {
+        complete = true
+        j++
+        break
+      }
+      if (/[\s/]/.test(ch)) {
+        j++
+        continue
+      }
+      let k = j
+      while (k < src.length && !/[\s/>=]/.test(src[k])) k++
+      if (k === j) k++ // a lone '=' where a name should be
+      const attrName = src.slice(j, k).toLowerCase()
+      j = k
+      while (j < src.length && /\s/.test(src[j])) j++
+      let value = ''
+      if (src[j] === '=') {
+        j++
+        while (j < src.length && /\s/.test(src[j])) j++
+        const q = src[j]
+        if (q === '"' || q === "'") {
+          const end = src.indexOf(q, j + 1)
+          if (end < 0) {
+            j = src.length
+            break
+          }
+          value = src.slice(j + 1, end)
+          j = end + 1
+        } else {
+          let e = j
+          while (e < src.length && !/[\s>]/.test(src[e])) e++
+          value = src.slice(j, e)
+          j = e
+        }
+      }
+      attrs.push([attrName, value])
+    }
+    i = j
+    if (!complete) break // a tag the input never finished is dropped, and so is the rest
+
+    if (closing) {
+      if (!allowed.has(name) || voids.has(name)) continue
+      const at = stack.lastIndexOf(name)
+      if (at < 0) continue
+      while (stack.length > at) close(stack.pop())
+      continue
+    }
+    if (dropped.has(name)) {
+      const re = new RegExp(`</${name}(?=[\\s/>])[^>]*>`, 'ig')
+      re.lastIndex = i
+      const m = re.exec(src)
+      i = m ? m.index + m[0].length : src.length
+      continue
+    }
+    if (name === 'plaintext') break
+    if (!allowed.has(name)) continue
+
+    let kept = ''
+    if (name === 'a') {
+      const href = attrs.find(([n]) => n === 'href')
+      const safe = href ? richSafeHref(href[1]) : null
+      if (!safe) continue // a link with no safe target keeps its words, not its tag
+      kept = ` href="${richEscape(safe)}"`
+    } else if (name === 'td' || name === 'th') {
+      for (const [n, v] of attrs) {
+        if ((n === 'colspan' || n === 'rowspan') && /^\s*[1-9][0-9]?\s*$/.test(v)) kept += ` ${n}="${v.trim()}"`
+      }
+    } else if (name === 'ol') {
+      const start = attrs.find(([n]) => n === 'start')
+      if (start && /^\s*[0-9]{1,4}\s*$/.test(start[1])) kept = ` start="${Number(start[1])}"`
+    }
+
+    if (voids.has(name)) {
+      out.push(`<${name}>`)
+      if (name === 'br') plain.push('\n')
+      continue
+    }
+    out.push(`<${name}${kept}>`)
+    stack.push(name)
+    if (blockEnd.has(name)) lineBreak()
+    if (/^h[1-6]$/.test(name)) {
+      counts[name] += 1
+      counts.headings += 1
+    } else if (name === 'ol' || name === 'ul') {
+      counts[name] += 1
+      lists.push({ kind: name, n: name === 'ol' && /start="(\d+)"/.test(kept) ? Number(/start="(\d+)"/.exec(kept)[1]) - 1 : 0 })
+    } else if (name === 'li') {
+      counts.li += 1
+      const list = lists[lists.length - 1]
+      const depth = Math.max(0, lists.length - 1)
+      if (list && list.kind === 'ol') {
+        list.n += 1
+        plain.push(`${'  '.repeat(depth)}${list.n}. `)
+      } else {
+        plain.push(`${'  '.repeat(depth)}- `)
+      }
+    } else if (name === 'b' || name === 'strong') {
+      counts.bold += 1
+    } else if (name === 'p') {
+      counts.paragraphs += 1
+    } else if (name === 'td' || name === 'th') {
+      plain.push('\t')
+    }
+  }
+  while (stack.length) close(stack.pop())
+
+  const text = plain
+    .join('')
+    .replace(/[ \t]*\n[ \t]*/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  return { ok: true, html: out.join(''), text, counts }
+}
+
+/**
+ * What an insert did, from the editor's counts before and after it.
+ *
+ * `landed` is whether the editor changed at all: an editor that ignored the
+ * event leaves every count where it was. `formatted` is whether it kept the
+ * formatting the HTML asked for: every heading and list item, and at least one
+ * bold run when the HTML had bold (editors merge adjacent runs). With
+ * `replaced`, the counts of the content the insert replaced, the baseline is
+ * what was there without it.
+ */
+export function richVerdict(expected, before, after, replaced = null) {
+  const num = (o, k) => (o && Number.isFinite(o[k]) ? o[k] : 0)
+  const added = {}
+  for (const k of RICH_TEXT.COUNTS) {
+    const base = num(before, k) - (replaced ? num(replaced, k) : 0)
+    added[k] = num(after, k) - Math.max(0, base)
+  }
+  const landed = RICH_TEXT.COUNTS.some((k) => num(after, k) !== num(before, k))
+  const formatted =
+    landed &&
+    added.headings >= num(expected, 'headings') &&
+    added.li >= num(expected, 'li') &&
+    (num(expected, 'bold') === 0 || added.bold >= 1)
+  return { landed, formatted, added }
+}

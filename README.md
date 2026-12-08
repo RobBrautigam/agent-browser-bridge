@@ -396,7 +396,7 @@ landing on whatever tab now holds that number.
 | Tier | Tools | Policy |
 |---|---|---|
 | Read | `browser_list_profiles`, `browser_list_tabs`, `browser_list_groups`, `browser_read_page`, `browser_screenshot`, `browser_scroll`, `bridge_status` | always allowed |
-| Write | `browser_navigate`, `browser_open_tab`, `browser_open_or_focus`, `browser_close_tab`, `browser_activate_tab`, `browser_discard_tab`, `browser_click`, `browser_fill`, `browser_press_keys`, `browser_wait_for`, `browser_sort_window`, `browser_group_tabs`, `browser_update_group`, `browser_move_group`, `browser_ungroup_tabs`, `browser_gather_group`, `browser_reload_extension` | allowed, always audited |
+| Write | `browser_navigate`, `browser_open_tab`, `browser_open_or_focus`, `browser_close_tab`, `browser_activate_tab`, `browser_discard_tab`, `browser_click`, `browser_fill`, `browser_insert_html`, `browser_press_keys`, `browser_wait_for`, `browser_sort_window`, `browser_group_tabs`, `browser_update_group`, `browser_move_group`, `browser_ungroup_tabs`, `browser_gather_group`, `browser_reload_extension` | allowed, always audited |
 | Armed | `browser_eval_js`, `browser_upload_file` | refused unless that profile is armed; see What arm does. An upload also needs the upload folder; see Uploading a file |
 | Control | `bridge_arm`, `bridge_panic` | |
 
@@ -406,6 +406,13 @@ over CSS selectors. `browser_fill` has a `set` mode that defeats React's value
 tracker and a `type` mode that sends real keystrokes for consoles that only
 enable Save on them. A password or one-time-code field is refused unless the
 session carries a recorded yes for that site (see Security).
+
+`browser_insert_html` puts formatted content (headings, lists, bold, links,
+tables) into a rich text editor the way a person's paste does, and answers
+with what the editor kept, so a contract or a proposal arrives formatted at
+paste speed instead of typed one key at a time. The HTML is reduced to
+formatting tags before it reaches the page. Which editors take which method:
+[docs/recipes/rich-text-editors.md](docs/recipes/rich-text-editors.md).
 
 `browser_sort_window` puts a window's oldest tab on the left and its newest on
 the right, for one window or every window of a profile, each on its own.
