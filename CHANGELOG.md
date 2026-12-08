@@ -11,6 +11,59 @@ replaces the one-time steps in the earlier entries.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-08
+
+Formatted text into a rich text editor at paste speed, read back in the same
+call.
+
+### Added
+
+- `browser_insert_html`: puts formatted content (headings, numbered and
+  bulleted lists, bold, italic, links, tables) into a rich text editor the way
+  a person's paste does, and answers with what the editor kept: whether it
+  landed, whether the formatting was kept, the method used, and the counts
+  expected, kept and added (headings by level, lists, list items, bold runs,
+  paragraphs, characters). Methods: a `paste` event carrying a `DataTransfer`
+  with `text/html` and `text/plain` (followed, when no editor takes it, by the
+  `beforeinput` `insertFromPaste` a real paste fires next), `insertHTML`
+  (`document.execCommand`), and `insertText` (trusted plain text through the
+  debugger, line by line). `auto` tries them in that order and moves on only
+  when the page took nothing and nothing changed, so nothing goes in twice. A target is named
+  by `ref` or `selector`, or is what has focus; `frame` reaches an editor in a
+  same-origin iframe. Recipe: `docs/recipes/rich-text-editors.md`.
+- Under the wire it is the FILL op in a new mode, `html`, so a broker already
+  running passes it; only the extension and the MCP server need the new code.
+- `sanitizeRichHtml`, `richSafeHref` and `richVerdict` in the contract (and
+  its mirror): the HTML is rebuilt from its tokens with an allowlist of
+  formatting tags in the extension, before anything reaches the page. No
+  script, style, frame, image, form control, event handler, class, style
+  attribute or non-http, non-mailto link survives.
+
+### Security
+
+- The write stays a WRITE, beside `browser_fill`, not behind the arm rail:
+  the caller runs no code, the markup the page receives is the extension's
+  own, and the target must be an editable region. The password guard runs on
+  the target before any write and on the focus before every trusted line,
+  with no grant read, whatever the call carries: formatted text never goes
+  into a password or one-time-code field, and the MCP tool sends no account
+  word.
+- Hardened in review before release: the write refuses when focus or the
+  selection left the editor after the caret was placed; the plain-text
+  method checks before every line and Enter that focus is still in the
+  editor; no target and nothing focused is refused; no method starts after
+  the deadline; a dropped tag that is void, self-closed or never closed no
+  longer takes the rest of the document; kept links are written as the
+  browser reads them; limits are what one request can carry and finish
+  (200,000 characters of HTML, 150 typed lines).
+
+### Upgrading
+
+- A pull, then `node scripts/reload-extension.mjs <profile>` (or `--all`)
+  reaches the extension, and a new agent session starts an MCP server with the
+  tool. The broker needs no restart. A profile still on 1.6.x answers mode
+  `html` as an unknown mode, so a stale profile fails loudly, never silently.
+
 ## [1.6.1] - 2026-12-07
 
 A version raise with no change in code, so that a profile still serving code

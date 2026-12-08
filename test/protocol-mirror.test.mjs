@@ -44,6 +44,7 @@ const IDENTICAL = [
   'SIGN_IN_HOSTS',
   'TOKEN_RELAY',
   'HOST_ONLY_OPS',
+  'RICH_TEXT',
 ]
 
 test('every mirrored constant is identical to the shared contract', () => {

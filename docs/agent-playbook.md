@@ -69,6 +69,30 @@ point the agent at this file.
     something (a report you generated, a page you changed), it reuses the tab
     already showing it instead of stacking a new one each time.
 
+## Formatted text into a rich editor
+
+A document editor (a contract, a proposal, a wiki page, a CMS body) is not a
+form field. Typing into one key by key is slow, and it arrives unformatted:
+Enter makes whatever paragraph the editor likes, and a bold toggle sticks.
+
+- **Write the section as HTML and insert it with `browser_insert_html`.**
+  Headings as `h1` to `h3`, lists as `ol` and `ul` with `li`, emphasis as
+  `strong` and `em`. The editor parses it the way it parses a person's paste,
+  so the result is the editor's own headings, lists and bold, in its own
+  styles. One call puts a whole section in.
+- **Put the caret first, or say where.** Click into the editor where the text
+  belongs (or name the element and use `at: "end"`), or select the
+  placeholder text and use `at: "replace"`. An editor inside an iframe needs
+  `frame`, the iframe's selector, and a `selector` inside it.
+- **Read the answer, not the page.** `landed` says the editor changed;
+  `formatted` says it kept every heading and list item you sent and some bold;
+  `added` has the counts. `landed` without `formatted` means the editor took
+  the plain text only: undo in the editor before you try another `method`,
+  or the content goes in twice. When the summary says the editor TOOK the
+  insert but showed no added text, read the page before any retry.
+- **Leave `method` on `auto`** unless the recipe for that editor says
+  otherwise ([recipes/rich-text-editors.md](recipes/rich-text-editors.md)).
+
 ## Sharing the browser
 
 12. **One driver per browser.** Do not fan browser work out to parallel

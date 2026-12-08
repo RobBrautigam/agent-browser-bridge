@@ -35,6 +35,9 @@ import {
   originOf,
   parseTabHandle,
   planOpenOrFocus,
+  RICH_TEXT,
+  richVerdict,
+  sanitizeRichHtml,
   secretFieldVerdict,
 } from './protocol.js'
 import { buildSnapshot, clearSnapshot, resolveRef, snapshotMeta } from './snapshot.js'
@@ -1298,7 +1301,7 @@ async function settleAfterEnter(tabId, seq) {
   }
   throw new OpError(
     ERR.TIMEOUT,
-    `Stopped after ${seq.sent} key(s): the page was still loading after an Enter, so the field the next key would land in could not be checked.`,
+    `Stopped after ${seq.sent} ${seq.unit || 'key(s)'}: the page was still loading after an Enter, so the field the next key would land in could not be checked.`,
     { sent: seq.sent }
   )
 }
@@ -1328,7 +1331,7 @@ async function guardFocus(tabId, tab, args, secret, seq) {
     return err
   }
   if (args && Number.isFinite(args.deadlineAt) && Date.now() >= args.deadlineAt - DEADLINE_MARGIN_MS) {
-    throw new OpError(ERR.TIMEOUT, `Stopped after ${seq.sent} key(s): the operation's time ran out before the next key.`, {
+    throw new OpError(ERR.TIMEOUT, `Stopped after ${seq.sent} ${seq.unit || 'key(s)'}: the operation's time ran out before the next key.`, {
       sent: seq.sent,
     })
   }
@@ -1349,7 +1352,7 @@ async function guardFocus(tabId, tab, args, secret, seq) {
   }
   throw new OpError(
     last.code,
-    `Stopped after ${seq.sent} key(s): the page changed and the field the next key would land in could not be checked (${last.code}).`,
+    `Stopped after ${seq.sent} ${seq.unit || 'key(s)'}: the page changed and the field the next key would land in could not be checked (${last.code}).`,
     { sent: seq.sent }
   )
 }
@@ -1358,9 +1361,10 @@ async function fill(args) {
   const tabId = await requireTabId(args)
   const tab = await getTab(tabId)
   assertNotRestricted(tab)
+  const mode = String((args && args.mode) || 'set').toLowerCase()
+  if (mode === RICH_TEXT.MODE) return fillRich(args || {}, tabId, tab)
   const selector = await requireSelector(tabId, args)
   const value = args && args.value !== undefined ? args.value : ''
-  const mode = String((args && args.mode) || 'set').toLowerCase()
   const seq = { sent: 0, enter: false, site: null }
   const secret = await guardSecretField(tabId, tab, selector, args, { seq })
 
@@ -1373,7 +1377,7 @@ async function fill(args) {
     return { ...assertPageOk(result, 'fill'), tier: 1, mode: 'set', ...secret }
   }
 
-  if (mode !== 'type') throw new OpError(ERR.BAD_REQUEST, `Unknown mode "${mode}". Use "set" or "type".`)
+  if (mode !== 'type') throw new OpError(ERR.BAD_REQUEST, `Unknown mode "${mode}". Use "set", "type" or "${RICH_TEXT.MODE}".`)
 
   // Mode "type" exists for consoles that only enable Save on real keystrokes.
   // Nothing below tier 2 can produce a trusted key event.
@@ -1407,6 +1411,244 @@ async function fill(args) {
   })
 
   return { ok: true, selector, tier: 2, mode: 'type', typed: text.length, focused: focus.focused, tag: focus.tag, ...secret }
+}
+
+/** Fill mode "html": how long an editor gets to show what it did with an insert. */
+const RICH_PLACE_WAIT_MS = 250
+const RICH_POLL_MS = 150
+const RICH_STABLE_MS = 450
+const RICH_QUIET_DEFAULT_MS = 1_500
+const RICH_MAX_MS = 10_000
+
+/**
+ * Fill mode "html": formatted content into a rich text editor, the way a
+ * person's paste would put it there, and what the editor kept.
+ *
+ * The caller's HTML is reduced to the contract's allowlist HERE, before
+ * anything reaches the page (sanitizeRichHtml), so the page only ever receives
+ * markup this extension wrote. The target is probed first and judged by the
+ * password guard with NO grant, whatever the call carried: formatted text
+ * never goes into a password or one-time-code field. A target that is not an
+ * editable region is refused; browser_fill's "set" is the way for an input.
+ *
+ * Each method places the caret, waits for the editor to read the selection,
+ * inserts, then reads the editor's counts until they stop changing (or, when
+ * nothing changes, for the quiet window). "auto" tries RICH_TEXT.AUTO_ORDER and
+ * stops at the first method the page took (a cancelled paste, an execCommand
+ * that acted) or that changed the editor, formatted or not: moving on after
+ * one would insert the content twice. No method starts after the deadline. The
+ * answer says which method landed, whether the formatting was kept, and the
+ * counts expected, kept and added, so the caller verifies without a second read.
+ */
+async function fillRich(args, tabId, tab) {
+  const method = typeof args.method === 'string' && args.method ? args.method : 'auto'
+  if (!RICH_TEXT.METHODS.includes(method)) {
+    throw new OpError(ERR.BAD_REQUEST, `Unknown method "${method}". Use one of: ${RICH_TEXT.METHODS.join(', ')}.`)
+  }
+  const at = typeof args.at === 'string' && args.at ? args.at : 'selection'
+  if (!RICH_TEXT.AT.includes(at)) {
+    throw new OpError(ERR.BAD_REQUEST, `Unknown position "${at}". Use one of: ${RICH_TEXT.AT.join(', ')}.`)
+  }
+  if (typeof args.html !== 'string' || !args.html.trim()) {
+    throw new OpError(ERR.BAD_REQUEST, '"html" is required: the formatted content to insert.')
+  }
+  const clean = sanitizeRichHtml(args.html)
+  if (!clean.ok) {
+    throw new OpError(
+      ERR.BAD_REQUEST,
+      clean.reason === 'too_large' ? `"html" is over ${RICH_TEXT.MAX_HTML_CHARS} characters.` : `"html" was refused (${clean.reason}).`
+    )
+  }
+  if (!clean.counts.chars) {
+    throw new OpError(ERR.BAD_REQUEST, 'Nothing is left to insert: the HTML holds no text once reduced to the formatting tags the bridge keeps.')
+  }
+  const text = typeof args.text === 'string' && args.text.trim() ? args.text : clean.text
+  const lines = String(text).replace(/\r\n?/g, '\n').split('\n')
+  if (method === 'insertText') richLinesFit(lines.length, args.deadlineAt, true)
+  const frame = typeof args.frame === 'string' && args.frame.trim() ? args.frame.trim() : null
+  const hasSelector = typeof args.selector === 'string' && args.selector.trim()
+  const hasRef = typeof args.ref === 'string' && args.ref.trim()
+  if (frame && hasRef && !hasSelector) {
+    throw new OpError(ERR.BAD_REQUEST, 'A ref names an element of the top document. Inside a frame, name the target with "selector".')
+  }
+  const selector = hasSelector || hasRef ? (frame ? args.selector.trim() : await requireSelector(tabId, args)) : null
+  const quietMs = clampInt(args.waitMs, 200, RICH_MAX_MS, RICH_QUIET_DEFAULT_MS)
+  const base = { selector, frame, at }
+
+  const probe = assertPageOk(await runInPage(tabId, inject.pageRichText, { ...base, phase: 'probe' }), 'insert check')
+  const verdict = secretFieldVerdict({ field: probe.field, grant: null, url: probe.url || tab.url || tab.pendingUrl || '' })
+  if (!verdict.allowed) throw new OpError(ERR.SECRET_FIELD, verdict.message)
+  if (!probe.editable) {
+    throw new OpError(
+      ERR.BAD_REQUEST,
+      `The target is not an editable region (a contenteditable editor)${selector ? ` (${selector})` : ''}. Use browser_fill for an input or a textarea, or name the editor's element.`
+    )
+  }
+
+  const order = method === 'auto' ? RICH_TEXT.AUTO_ORDER : [method]
+  const started = Date.now()
+  const deadline = Number.isFinite(args.deadlineAt) ? args.deadlineAt - DEADLINE_MARGIN_MS : Infinity
+  const tried = []
+  let last = null
+  for (const m of order) {
+    // Never start a method after the caller was told the operation timed out.
+    if (Date.now() >= deadline) {
+      throw new OpError(ERR.TIMEOUT, `The insert's time ran out before method "${m}"; nothing more was written.`, { tried })
+    }
+    if (m === 'insertText' && !debuggerAvailable()) {
+      if (method !== 'auto') throw unsupported('Method "insertText" was requested.')
+      tried.push({ method: m, landed: false, formatted: false, skipped: 'chrome.debugger is unavailable' })
+      break
+    }
+    if (m === 'insertText' && method === 'auto') {
+      const fits = richLinesFit(lines.length, args.deadlineAt, false)
+      if (fits) {
+        tried.push({ method: m, landed: false, formatted: false, skipped: fits })
+        break
+      }
+    }
+    const t0 = Date.now()
+    const placed = assertPageOk(await runInPage(tabId, inject.pageRichText, { ...base, phase: 'place' }), 'insert caret')
+    await sleep(RICH_PLACE_WAIT_MS)
+    let first = null
+    let claimed = false
+    if (m === 'insertText') {
+      await insertPlainLines(tabId, tab, args, lines, base)
+    } else {
+      const wrote = await runInPage(tabId, inject.pageRichText, { ...base, phase: 'write', method: m, html: clean.html, text })
+      if (wrote && wrote.ok === false && wrote.reason === 'focus_left_editor') {
+        throw new OpError(
+          ERR.EXT_ERROR,
+          `Nothing was written by "${m}": focus or the selection left the editor between placing the caret and the write (${wrote.why}). Click nothing else in the tab and retry.`,
+          { tried }
+        )
+      }
+      assertPageOk(wrote, 'insert')
+      first = wrote.after || null
+      // The page took it: an editor cancelled the paste to handle it, or
+      // execCommand acted. No further method runs after that, whatever the
+      // counts say, so the content never goes in twice.
+      claimed = Boolean(wrote.pasteTaken || wrote.beforeInputTaken || wrote.execCommand)
+    }
+    const after = await settleRich(tabId, base, placed.before, first, claimed ? RICH_MAX_MS : quietMs, deadline)
+    const v = richVerdict(clean.counts, placed.before, after, at === 'replace' ? placed.target : null)
+    last = { method: m, after, v }
+    tried.push({ method: m, landed: v.landed, formatted: v.formatted, claimed, ms: Date.now() - t0 })
+    if (v.landed || claimed) break
+  }
+
+  const landed = Boolean(last && last.v.landed)
+  return {
+    ok: true,
+    mode: RICH_TEXT.MODE,
+    tier: landed && last.method === 'insertText' ? 2 : 1,
+    method: landed ? last.method : null,
+    landed,
+    formatted: Boolean(last && last.v.formatted),
+    family: probe.family || null,
+    selector,
+    frame,
+    at,
+    tried,
+    expected: clean.counts,
+    dropped: clean.dropped,
+    kept: last ? last.after : null,
+    added: last ? last.v.added : null,
+    ms: Date.now() - started,
+  }
+}
+
+/**
+ * Read the editor's counts until they settle: a change, then no further change
+ * for RICH_STABLE_MS; or no change at all for the quiet window, which is an
+ * editor that ignored the insert. The wait runs here, on the service worker's
+ * clock, because a background tab's own timers fire at most once a second.
+ */
+async function settleRich(tabId, base, before, first, quietMs, deadline = Infinity) {
+  const key = (c) => JSON.stringify(c || null)
+  const start = Date.now()
+  let last = first
+  let changedAt = first && key(first) !== key(before) ? start : null
+  if (!last) {
+    last = assertPageOk(await runInPage(tabId, inject.pageRichText, { ...base, phase: 'count' }), 'insert read-back').after
+    if (key(last) !== key(before)) changedAt = Date.now()
+  }
+  while (Date.now() - start < RICH_MAX_MS && Date.now() < deadline) {
+    if (changedAt === null && Date.now() - start >= quietMs) break
+    if (changedAt !== null && Date.now() - changedAt >= RICH_STABLE_MS) break
+    await sleep(RICH_POLL_MS)
+    const now = assertPageOk(await runInPage(tabId, inject.pageRichText, { ...base, phase: 'count' }), 'insert read-back').after
+    if (key(now) !== key(last)) {
+      last = now
+      changedAt = Date.now()
+    }
+  }
+  return last
+}
+
+/**
+ * The "insertText" method: the plain text through CDP Input.insertText, one
+ * line at a time with an Enter between, each a trusted input event. The
+ * focused field is checked before every line and every Enter, with no grant,
+ * as mode "type" checks before every key: focus can move while text goes in.
+ */
+async function insertPlainLines(tabId, tab, args, lines, base) {
+  const guarded = { ...args, accountWordGrant: null }
+  const seq = { sent: 0, enter: false, site: null, unit: 'line(s) and Enter(s)' }
+  const secret = {}
+  // Before every trusted line and Enter: the focused field is no secret field
+  // (guardFocus), and focus is still in THIS editor, since a trusted Enter on
+  // a dialog's default button or a chat box would press it or send a line.
+  const check = async () => {
+    await guardFocus(tabId, tab, guarded, secret, seq)
+    const here = assertPageOk(await runInPage(tabId, inject.pageRichText, { ...base, phase: 'focus' }), 'insert focus check')
+    if (!here.inside) {
+      throw new OpError(
+        ERR.EXT_ERROR,
+        `Stopped after ${seq.sent} ${seq.unit}: focus is not in the editor (${here.why}), so the next trusted key would land elsewhere.`,
+        { sent: seq.sent }
+      )
+    }
+  }
+  await check()
+  await withDebugger(tabId, async () => {
+    for (let i = 0; i < lines.length; i++) {
+      if (i > 0) {
+        if (seq.sent > 0) await check()
+        seq.sent += 1
+        seq.enter = true
+        // keyDown carrying '\r' is what makes an editor start a new paragraph
+        // (a rawKeyDown alone sends no character), as a person's Enter does.
+        const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }
+        await cdp(tabId, 'Input.dispatchKeyEvent', { ...enter, type: 'keyDown', text: '\r', unmodifiedText: '\r' })
+        await cdp(tabId, 'Input.dispatchKeyEvent', { ...enter, type: 'keyUp' })
+      }
+      if (!lines[i]) continue
+      if (seq.sent > 0) await check()
+      seq.sent += 1
+      seq.enter = false
+      await cdp(tabId, 'Input.insertText', { text: lines[i] })
+    }
+  })
+}
+
+/**
+ * Whether "insertText" can finish `count` lines before the deadline: null when
+ * it can, else why not. `strict` (the method named outright) throws instead.
+ * A typing run that cannot finish never starts, so it never leaves half a
+ * document behind.
+ */
+function richLinesFit(count, deadlineAt, strict) {
+  let why = null
+  let code = ERR.BAD_REQUEST
+  if (count > RICH_TEXT.MAX_TEXT_LINES) {
+    why = `the plain text has ${count} lines; "insertText" takes at most ${RICH_TEXT.MAX_TEXT_LINES}`
+  } else if (Number.isFinite(deadlineAt) && deadlineAt - DEADLINE_MARGIN_MS - Date.now() < count * RICH_TEXT.LINE_MS) {
+    why = `${count} lines need about ${Math.ceil((count * RICH_TEXT.LINE_MS) / 1000)} s and less is left before the deadline`
+    code = ERR.TIMEOUT
+  }
+  if (why && strict) throw new OpError(code, `Nothing was typed: ${why}.`)
+  return why
 }
 
 /**

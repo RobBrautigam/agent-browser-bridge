@@ -233,6 +233,40 @@ What it does not defend, stated plainly:
   not recognized. Most sign-in and sign-up forms say what their fields are,
   because password managers depend on it.
 
+## Formatted text into an editor
+
+`browser_insert_html` writes caller-supplied HTML into a page, which is the
+shape of a script injection, so its rails are these:
+
+- **The page never receives the caller's markup.** The extension rebuilds the
+  HTML from its tokens before anything is sent to the page
+  (`sanitizeRichHtml` in the contract): only formatting tags, with no
+  attribute but an http, https or mailto `href`, a cell's spans and a list's
+  start, and all text escaped. Script, style, frames, form controls, `svg`,
+  `math` and the rest go with their content; images go, so an insert makes
+  the page fetch nothing. A tokenizing difference from the browser can change
+  what is kept, never let markup through, because nothing is passed through.
+- **A WRITE, not an armed op.** It sits beside `browser_fill`: the caller runs
+  no code, and what reaches the page is the extension's own markup inside a
+  paste event (or `execCommand`) aimed at an editable region. Arming it would
+  put a human in front of every document an agent formats, which is the step
+  it exists to remove; an editor's own API (main-world code) stays behind the
+  arm rail with `browser_eval_js`.
+- **Never into a secret field.** The target is judged by the password guard
+  before any write, and the focus before every trusted line of the plain-text
+  method, with no grant read whatever the call carries; the MCP tool sends no
+  account word.
+- **Only into the editor judged.** The write refuses when focus has moved to
+  another element or the selection has left the editor since the caret was
+  placed, and the plain-text method checks before every line and every Enter
+  that focus is still in that editor, so a trusted Enter never presses a
+  dialog's button or sends a chat line. With no target named and nothing
+  focused, the call is refused rather than aimed at the page's first editor.
+- **Never twice, never after the deadline.** `auto` moves to another method
+  only when the page took nothing and nothing changed, no method starts after
+  the operation's deadline, and a typing run that cannot finish never starts.
+- **No clipboard.** The person's clipboard is never read or written.
+
 ## Uploading a file
 
 `browser_upload_file` sends a file from this machine to a website. That is the

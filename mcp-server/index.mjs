@@ -35,6 +35,7 @@ import {
   OPS,
   PRODUCT_NAME,
   RESTRICTED_URL_PREFIXES,
+  RICH_TEXT,
   TIMING,
   UPLOAD_LIMITS,
   describeExtensionReload,
@@ -42,6 +43,7 @@ import {
 } from '../shared/protocol.mjs'
 import { MCP_SERVER_NAME } from '../shared/config.mjs'
 import { BridgeError, BrokerClient } from './client.mjs'
+import { insertHtml, summarizeInsert } from './rich-text.mjs'
 import * as shape from './shape.mjs'
 
 /* -------------------------------------------------------------------------- */
@@ -612,6 +614,48 @@ function registerWriteTools(server) {
         args: { tab, ref: ref ?? null, selector: selector ?? null, value, mode, ...receiptArgs() },
       })
       return shape.renderAction(`Filled ${ref || selector} in ${profile} ${tab} using mode "${mode}".`, result)
+    }
+  )
+
+  tool(
+    server,
+    'browser_insert_html',
+    {
+      title: 'Insert formatted text into a rich text editor',
+      description:
+        'Put formatted content (headings, numbered and bulleted lists, bold, italic, links, tables) into a rich text editor such as a contract, proposal or document editor, at paste speed, and read back what the editor kept. Use it instead of browser_fill or typing whenever the text has structure: the editor parses the HTML the way it parses a person\'s paste, so headings, lists and bold arrive as the editor\'s own formatting. Give `html`; it is reduced to formatting tags before it reaches the page (no script, style, image, frame, event handler or non-http link survives). Name the editor by `ref` or `selector`, or leave both out to use what has focus; `frame` is a CSS selector for a same-origin iframe that holds the editor. `at` puts the content at the current selection if it is inside the editor (else at its end), at the end, or in place of the target element\'s content ("replace"). `method` "auto" tries a paste event, then execCommand insertHTML, then trusted plain text, and moves on only when the page took nothing and nothing changed, so nothing goes in twice. The answer carries `landed`, `formatted`, the method used, and the counts expected, kept and added (headings by level, lists, list items, bold runs, paragraphs, characters): check `formatted` rather than reading the page again. Never into a password or one-time-code field.',
+      inputSchema: z.object({
+        profile: profileArg,
+        tab: tabArg,
+        ref: refArg.optional(),
+        selector: selectorArg.optional(),
+        frame: z
+          .string()
+          .optional()
+          .describe('A CSS selector, in the top document, for the same-origin iframe the editor lives in. The `selector` is then read inside that frame.'),
+        html: z.string().min(1).describe('The formatted content as HTML: h1 to h6, p, ul, ol, li, strong or b, em or i, u, s, a href, blockquote, pre, code, br, hr, and tables.'),
+        text: z.string().optional().describe('The plain text flavor, for editors that read only text/plain. Built from the HTML when left out.'),
+        method: z
+          .enum([...RICH_TEXT.METHODS])
+          .default('auto')
+          .describe('"auto" (paste, then insertHTML, then insertText), or one method only. "insertText" is plain text through trusted input and needs escalated capabilities.'),
+        at: z
+          .enum([...RICH_TEXT.AT])
+          .default('selection')
+          .describe('"selection" (the caret or selection when inside the editor, else the end), "end", or "replace" (the target element\'s content).'),
+        waitMs: z
+          .number()
+          .int()
+          .min(200)
+          .max(10_000)
+          .optional()
+          .describe('How long an editor that shows no change is given before the next method is tried. Default 1500.'),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ profile, tab, ref, selector, frame, html, text, method, at, waitMs }) => {
+      const result = await insertHtml(client, { profile, tab, ref, selector, frame, html, text, method, at, waitMs })
+      return shape.renderAction(summarizeInsert(result, { profile, tab }), result)
     }
   )
 
