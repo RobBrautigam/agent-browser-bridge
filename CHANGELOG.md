@@ -27,8 +27,8 @@ call.
   with `text/html` and `text/plain` (followed, when no editor takes it, by the
   `beforeinput` `insertFromPaste` a real paste fires next), `insertHTML`
   (`document.execCommand`), and `insertText` (trusted plain text through the
-  debugger, line by line). `auto` tries them in that order and stops at the
-  first that changed the editor, so nothing goes in twice. A target is named
+  debugger, line by line). `auto` tries them in that order and moves on only
+  when the page took nothing and nothing changed, so nothing goes in twice. A target is named
   by `ref` or `selector`, or is what has focus; `frame` reaches an editor in a
   same-origin iframe. Recipe: `docs/recipes/rich-text-editors.md`.
 - Under the wire it is the FILL op in a new mode, `html`, so a broker already
@@ -48,6 +48,14 @@ call.
   with no grant read, whatever the call carries: formatted text never goes
   into a password or one-time-code field, and the MCP tool sends no account
   word.
+- Hardened in review before release: the write refuses when focus or the
+  selection left the editor after the caret was placed; the plain-text
+  method checks before every line and Enter that focus is still in the
+  editor; no target and nothing focused is refused; no method starts after
+  the deadline; a dropped tag that is void, self-closed or never closed no
+  longer takes the rest of the document; kept links are written as the
+  browser reads them; limits are what one request can carry and finish
+  (200,000 characters of HTML, 150 typed lines).
 
 ### Upgrading
 

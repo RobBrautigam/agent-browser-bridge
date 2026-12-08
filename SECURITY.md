@@ -256,6 +256,15 @@ shape of a script injection, so its rails are these:
   before any write, and the focus before every trusted line of the plain-text
   method, with no grant read whatever the call carries; the MCP tool sends no
   account word.
+- **Only into the editor judged.** The write refuses when focus has moved to
+  another element or the selection has left the editor since the caret was
+  placed, and the plain-text method checks before every line and every Enter
+  that focus is still in that editor, so a trusted Enter never presses a
+  dialog's button or sends a chat line. With no target named and nothing
+  focused, the call is refused rather than aimed at the page's first editor.
+- **Never twice, never after the deadline.** `auto` moves to another method
+  only when the page took nothing and nothing changed, no method starts after
+  the operation's deadline, and a typing run that cannot finish never starts.
 - **No clipboard.** The person's clipboard is never read or written.
 
 ## Uploading a file

@@ -997,8 +997,8 @@ export function pageRichText(payload) {
   const ZWSP = String.fromCharCode(0x200b)
 
   let doc = document
+  let holder = null
   if (frame) {
-    let holder = null
     try {
       holder = document.querySelector(frame)
     } catch (_e) {
@@ -1042,10 +1042,12 @@ export function pageRichText(payload) {
       doc = inner
       el = inner.activeElement || null
     }
-    if (!el) return { ok: false, reason: 'nothing_focused' }
+    // Nothing focused reads as the body: never guess an editor for the caller.
+    if (!el || ((el === doc.body || el === doc.documentElement) && !el.isContentEditable)) return { ok: false, reason: 'nothing_focused' }
   }
 
-  if (!el.isContentEditable) {
+  // A named wrapper may hold the editable region; a focused element is used as it is.
+  if (selector && !el.isContentEditable) {
     let inner = null
     try {
       inner = el.querySelector('[contenteditable]:not([contenteditable="false"])')
@@ -1058,6 +1060,35 @@ export function pageRichText(payload) {
   const editable = Boolean(el.isContentEditable)
   let host = el
   while (editable && host.parentElement && host.parentElement.isContentEditable) host = host.parentElement
+
+  // The selection that holds the editor's caret (a shadow root keeps its own).
+  const selectionOf = () => {
+    try {
+      const root = host.getRootNode ? host.getRootNode() : null
+      if (root && root !== doc && typeof root.getSelection === 'function') return root.getSelection()
+    } catch (_e) {
+      /* fall back to the document's selection */
+    }
+    return win.getSelection()
+  }
+  // Whether the next write lands in this editor: null when it does, else why
+  // not. The selection must sit in the editor, and focus must be in it or on
+  // nothing (a background tab may not move focus; a synthetic event and
+  // execCommand act on the selection). `strict`, for trusted keys, which go
+  // where focus is: focus itself must be in the editor, and a named frame
+  // must be the top document's focused element.
+  const focusLeft = (strict) => {
+    let a = doc.activeElement
+    for (let d = 0; a && a.shadowRoot && a.shadowRoot.activeElement && d < MAX_DEPTH; d++) a = a.shadowRoot.activeElement
+    const idle = !a || a === doc.body || a === doc.documentElement
+    if (strict ? idle || (a !== host && !host.contains(a)) : !idle && a !== host && !host.contains(a)) return 'focus_elsewhere'
+    if (strict && holder && document.activeElement !== holder) return 'focus_elsewhere'
+    const s = selectionOf()
+    if (!s || !s.rangeCount || !s.anchorNode || !s.focusNode || !host.contains(s.anchorNode) || !host.contains(s.focusNode)) {
+      return 'selection_elsewhere'
+    }
+    return null
+  }
 
   const weight = (node) => {
     try {
@@ -1157,9 +1188,13 @@ export function pageRichText(payload) {
 
   if (!editable) return { ok: false, reason: 'not_editable' }
   if (phase === 'count') return { ok: true, after: count(host) }
+  if (phase === 'focus') {
+    const left = focusLeft(true)
+    return { ok: true, inside: !left, why: left }
+  }
 
   if (phase === 'place') {
-    const sel = win.getSelection()
+    const sel = selectionOf()
     const had = sel && sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null
     const inside = Boolean(had && host.contains(had.startContainer) && host.contains(had.endContainer))
     try {
@@ -1172,9 +1207,20 @@ export function pageRichText(payload) {
       range = had
     } else {
       range = doc.createRange()
+      // Text the caret may sit in: visible, inside the editable region (not a
+      // contenteditable=false island such as a mention chip). An editor with
+      // no such text falls back to any editable text node (an empty editor's
+      // zero-width placeholder is where it expects the caret).
       const texts = []
+      const quiet = []
       const walker = doc.createTreeWalker(el, 4)
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) if (node.nodeValue) texts.push(node)
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const parent = node.parentElement
+        if (!node.nodeValue || !parent || !parent.isContentEditable) continue
+        if (String(node.nodeValue).split(ZWSP).join('').trim()) texts.push(node)
+        else quiet.push(node)
+      }
+      if (!texts.length) texts.push(...quiet)
       if (at === 'replace') {
         if (texts.length) {
           range.setStart(texts[0], 0)
@@ -1200,7 +1246,11 @@ export function pageRichText(payload) {
   }
 
   if (phase === 'write') {
-    const sel = win.getSelection()
+    // Focus or the selection can move between the caret and the write (a
+    // dialog's sign-in field, a click): then nothing is written.
+    const left = focusLeft(false)
+    if (left) return { ok: false, reason: 'focus_left_editor', why: left }
+    const sel = selectionOf()
     const anchor = sel && sel.anchorNode ? (sel.anchorNode.nodeType === 1 ? sel.anchorNode : sel.anchorNode.parentElement) : null
     const target = anchor && host.contains(anchor) ? anchor : host
     const out = { ok: true, method }

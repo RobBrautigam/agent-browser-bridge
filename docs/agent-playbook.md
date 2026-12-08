@@ -88,7 +88,8 @@ Enter makes whatever paragraph the editor likes, and a bold toggle sticks.
   `formatted` says it kept every heading and list item you sent and some bold;
   `added` has the counts. `landed` without `formatted` means the editor took
   the plain text only: undo in the editor before you try another `method`,
-  or the content goes in twice.
+  or the content goes in twice. When the summary says the editor TOOK the
+  insert but showed no added text, read the page before any retry.
 - **Leave `method` on `auto`** unless the recipe for that editor says
   otherwise ([recipes/rich-text-editors.md](recipes/rich-text-editors.md)).
 

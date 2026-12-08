@@ -203,8 +203,8 @@ const PASSWORD_FIELD = { tag: 'input', type: 'password', autocomplete: 'current-
  * A browser whose page answers pageRichText by phase. `lands` names the
  * methods the editor takes; any other leaves its counts where they were.
  */
-function fakeBrowser({ field = EDITOR_FIELD, editable = true, lands = ['paste'], debuggerOn = true } = {}) {
-  const state = { scripts: [], cdp: [] }
+function fakeBrowser({ field = EDITOR_FIELD, editable = true, lands = ['paste'], debuggerOn = true, claims = [], focusInside = () => true, fieldAt = null, writeLeft = false } = {}) {
+  const state = { scripts: [], cdp: [], fieldChecks: 0, focusChecks: 0 }
   const before = counts({ paragraphs: 1, chars: 12 })
   const landedCounts = counts({ headings: 3, h1: 1, h2: 2, ol: 1, ul: 1, li: 5, bold: 1, paragraphs: 3, chars: 140 })
   let inserted = false
@@ -223,7 +223,9 @@ function fakeBrowser({ field = EDITOR_FIELD, editable = true, lands = ['paste'],
         const payload = args[0]
         state.scripts.push({ name: func.name, payload })
         if (func.name === 'pageFieldKind') {
-          return [{ frameId: 0, result: { ok: true, url: 'https://editor.example/doc', focused: true, field } }]
+          state.fieldChecks += 1
+          const seen = fieldAt ? fieldAt(state.fieldChecks) : field
+          return [{ frameId: 0, result: { ok: true, url: 'https://editor.example/doc', focused: true, field: seen } }]
         }
         if (func.name !== 'pageRichText') throw new Error(`unexpected injection ${func.name}`)
         const now = inserted ? landedCounts : before
@@ -233,10 +235,18 @@ function fakeBrowser({ field = EDITOR_FIELD, editable = true, lands = ['paste'],
         if (payload.phase === 'place' || payload.phase === 'count') {
           return [{ frameId: 0, result: { ok: true, before: now, after: now, target: now } }]
         }
+        if (payload.phase === 'focus') {
+          state.focusChecks += 1
+          const inside = focusInside(state.focusChecks)
+          return [{ frameId: 0, result: { ok: true, inside, why: inside ? null : 'focus_elsewhere' } }]
+        }
         if (payload.phase === 'write') {
+          if (writeLeft) return [{ frameId: 0, result: { ok: false, reason: 'focus_left_editor', why: 'focus_elsewhere' } }]
           const took = lands.includes(payload.method)
           if (took) inserted = true
-          return [{ frameId: 0, result: { ok: true, before: now, after: took ? landedCounts : now, target: now, ms: 5 } }]
+          const claimed = claims.includes(payload.method)
+          const flags = payload.method === 'paste' ? { pasteTaken: claimed } : { execCommand: claimed }
+          return [{ frameId: 0, result: { ok: true, before: now, after: took ? landedCounts : now, target: now, ms: 5, ...flags } }]
         }
         throw new Error(`unknown phase ${payload.phase}`)
       },
@@ -350,7 +360,9 @@ test('"auto" falls back to trusted plain text, line by line, with the focus chec
     const inserts = state.cdp.filter((c) => c.method === 'Input.insertText').map((c) => c.params.text)
     assert.deepEqual(inserts, ['one', 'two'])
     assert.ok(state.cdp.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.key === 'Enter'))
-    assert.ok(state.scripts.filter((s) => s.name === 'pageFieldKind').length >= 2, 'the focused field is checked before each line')
+    // Two lines: before the first line, before the Enter, before the second line.
+    assert.equal(state.fieldChecks, 3, 'the focused field is checked before each line and each Enter')
+    assert.equal(state.focusChecks, 3, 'focus is checked to be in the editor before each line and each Enter')
     assert.equal(result.method, 'insertText')
     assert.equal(result.tier, 2)
   })
@@ -445,4 +457,201 @@ test('browser_insert_html is registered with a required profile and the four met
   const body = source.slice(at, at + 4000)
   assert.match(body, /profile: profileArg,/)
   assert.match(body, /RICH_TEXT\.METHODS/)
+})
+
+/* -------------------------------------------------------------------------- */
+/* 5. The review's cases: fidelity, focus, double inserts, limits             */
+/* -------------------------------------------------------------------------- */
+
+test('bold is expected only where the read-back counts it: outside headings and header cells, with text', () => {
+  assert.equal(shared.sanitizeRichHtml('<h2><strong>Scope</strong></h2><ul><li>a</li></ul>').counts.bold, 0)
+  assert.equal(shared.sanitizeRichHtml('<table><tr><th><b>Item</b></th></tr></table>').counts.bold, 0)
+  assert.equal(shared.sanitizeRichHtml('<p><b> </b>x</p>').counts.bold, 0)
+  assert.equal(shared.sanitizeRichHtml('<p><b><strong>x</strong> y</b> and <b>z</b></p>').counts.bold, 2)
+})
+
+test('a void, self-closed or unclosed dropped tag goes alone and never takes the rest of the document', () => {
+  for (const html of [
+    '<p>Intro</p><embed src=x><h2>Terms</h2><p>more</p>',
+    '<p>Intro</p><svg/><h2>Terms</h2><p>more</p>',
+    '<p>Intro</p><math /><h2>Terms</h2><p>more</p>',
+    '<p>Intro</p><option>a<h2>Terms</h2><p>more</p>',
+  ]) {
+    const out = shared.sanitizeRichHtml(html)
+    assert.match(out.html, /<h2>Terms<\/h2><p>more<\/p>$/, html)
+    assert.equal(out.counts.headings, 1, html)
+    assert.deepEqual(mirror.sanitizeRichHtml(html), out)
+  }
+  const gone = shared.sanitizeRichHtml('<p>a</p><script>alert(1)</script><select><option>x</option></select><p>b</p>')
+  assert.equal(gone.html, '<p>a</p><p>b</p>')
+  assert.equal(gone.dropped, 2)
+})
+
+test('a kept link is written as the browser reads it, not rewritten', () => {
+  assert.equal(shared.richSafeHref('mailto:a@b.com?subject=Contract review'), 'mailto:a@b.com?subject=Contract review')
+  assert.equal(shared.richSafeHref('https://example.com/?a=1&copy=2&para=3'), 'https://example.com/?a=1&copy=2&para=3')
+  assert.equal(shared.richSafeHref('https://example.com/?a=1&amp;b=2'), 'https://example.com/?a=1&b=2')
+  assert.equal(shared.richSafeHref(' https://exa\tmple.com/x\n '), 'https://example.com/x')
+  assert.equal(shared.richSafeHref('java script:alert(1)'), null)
+  assert.equal(shared.richSafeHref('ht' + String.fromCharCode(0x200b) + 'tps://example.com/'), null, 'a scheme the browser would not read as judged')
+  assert.equal(shared.richSafeHref('jav&#x09;ascript:alert(1)'), null)
+  const html = shared.sanitizeRichHtml('<p><a href="https://example.com/?q=a b&copy=1">x</a> &mdash and</p>').html
+  assert.equal(html, '<p><a href="https://example.com/?q=a b&amp;copy=1">x</a> &amp;mdash and</p>')
+})
+
+test('the plain flavor keeps a nested list indented and reads a source line break as a space', () => {
+  assert.equal(shared.sanitizeRichHtml('<ul><li>a<ul><li>b</li></ul></li><li>c</li></ul>').text, '- a\n  - b\n- c')
+  assert.equal(shared.sanitizeRichHtml('<p>one\n   two</p>\n  <p>three</p>').text, 'one two\nthree')
+  assert.equal(shared.sanitizeRichHtml('<pre>a\n  b</pre>').text, 'a\n  b')
+  assert.equal(shared.sanitizeRichHtml('<table><tr><td>a</td><td>b</td></tr></table>').text, 'a\tb')
+})
+
+test('a deletion, or a change that adds no text, is not an insert that landed', () => {
+  const before = counts({ paragraphs: 2, chars: 40 })
+  assert.equal(shared.richVerdict(counts({ chars: 10 }), before, counts({ paragraphs: 1, chars: 20 })).landed, false)
+  assert.equal(shared.richVerdict(counts({ chars: 10 }), before, counts({ paragraphs: 3, chars: 40 })).landed, false)
+  assert.equal(shared.richVerdict(counts({ chars: 10 }), before, counts({ paragraphs: 3, chars: 50 })).landed, true)
+})
+
+test('"auto" tries no further method once the page took the paste, even with no change seen', async () => {
+  await withBrowser({ lands: [], claims: ['paste'] }, async (ops, state) => {
+    const result = await ops.runOp(OPS.FILL, { [RAW_TAB_ID_FIELD]: 7, selector: '#editor', mode: 'html', html: SAMPLE, waitMs: 200 })
+    assert.deepEqual(writes(state).map((s) => s.payload.method), ['paste'])
+    assert.equal(result.landed, false)
+    assert.equal(result.tried[0].claimed, true)
+    assert.equal(state.cdp.length, 0, 'no trusted typing after a paste the page took')
+  })
+})
+
+test('a write the page refuses because focus left the editor stops the insert, with nothing further tried', async () => {
+  await withBrowser({ lands: ['paste', 'insertHTML'], writeLeft: true }, async (ops, state) => {
+    await assert.rejects(
+      ops.runOp(OPS.FILL, { [RAW_TAB_ID_FIELD]: 7, selector: '#editor', mode: 'html', html: SAMPLE }),
+      (err) => err.code === ERR.EXT_ERROR && /Nothing was written/.test(err.message) && /focus_elsewhere/.test(err.message)
+    )
+    assert.equal(writes(state).length, 1)
+    assert.equal(state.cdp.length, 0)
+  })
+})
+
+test('no method starts after the operation deadline', async () => {
+  await withBrowser({ lands: ['paste'] }, async (ops, state) => {
+    await assert.rejects(
+      ops.runOp(OPS.FILL, { [RAW_TAB_ID_FIELD]: 7, selector: '#editor', mode: 'html', html: SAMPLE, deadlineAt: Date.now() + 100 }),
+      (err) => err.code === ERR.TIMEOUT
+    )
+    assert.equal(writes(state).length, 0)
+  })
+})
+
+test('trusted typing stops the moment focus leaves the editor, before the next Enter', async () => {
+  await withBrowser({ lands: ['insertText'], focusInside: (n) => n < 2 }, async (ops, state) => {
+    await assert.rejects(
+      ops.runOp(OPS.FILL, { [RAW_TAB_ID_FIELD]: 7, selector: '#editor', mode: 'html', html: '<p>one</p><p>two</p>', method: 'insertText' }),
+      (err) => err.code === ERR.EXT_ERROR && /Stopped after 1 line\(s\) and Enter\(s\)/.test(err.message)
+    )
+    assert.deepEqual(state.cdp.filter((c) => c.method === 'Input.insertText').map((c) => c.params.text), ['one'])
+    assert.equal(state.cdp.filter((c) => c.method === 'Input.dispatchKeyEvent').length, 0, 'no Enter went out')
+  })
+})
+
+test('trusted typing stops when a later check finds a password field, even with a grant the caller sent', async () => {
+  const fieldAt = (n) => (n < 2 ? EDITOR_FIELD : PASSWORD_FIELD)
+  await withBrowser({ lands: ['insertText'], fieldAt }, async (ops, state) => {
+    await assert.rejects(
+      ops.runOp(OPS.FILL, {
+        [RAW_TAB_ID_FIELD]: 7,
+        selector: '#editor',
+        mode: 'html',
+        html: '<p>one</p><p>two</p>',
+        method: 'insertText',
+        accountWordGrant: { file: 'x.md', services: ['editor.example'] },
+      }),
+      (err) => err.code === ERR.SECRET_FIELD
+    )
+    assert.deepEqual(state.cdp.filter((c) => c.method === 'Input.insertText').map((c) => c.params.text), ['one'])
+  })
+})
+
+test('"insertText" refuses, before the page is touched, a text longer than it can finish', async () => {
+  await withBrowser({ lands: ['insertText'] }, async (ops, state) => {
+    const html = Array.from({ length: shared.RICH_TEXT.MAX_TEXT_LINES + 1 }, (_, n) => `<p>line ${n}</p>`).join('')
+    await assert.rejects(
+      ops.runOp(OPS.FILL, { [RAW_TAB_ID_FIELD]: 7, selector: '#editor', mode: 'html', html, method: 'insertText' }),
+      (err) => err.code === ERR.BAD_REQUEST && /at most/.test(err.message)
+    )
+    await assert.rejects(
+      ops.runOp(OPS.FILL, { [RAW_TAB_ID_FIELD]: 7, selector: '#editor', mode: 'html', html: '<p>a</p><p>b</p><p>c</p>', method: 'insertText', deadlineAt: Date.now() + 1_600 }),
+      (err) => err.code === ERR.TIMEOUT && /Nothing was typed/.test(err.message)
+    )
+    assert.equal(state.scripts.filter((s) => s.name === 'pageRichText').length, 0)
+  })
+})
+
+/** Run the page function with a fake document: just enough DOM for its early answers. */
+async function withPage({ active, selection }, fn) {
+  const inject = await import('../extension/lib/inject.js')
+  const host = { tagName: 'DIV', isContentEditable: true, parentElement: null }
+  const inside = { tagName: 'P', isContentEditable: true, parentElement: host }
+  host.contains = (n) => n === host || n === inside || (n && n.parentElement === inside)
+  const body = { tagName: 'BODY', isContentEditable: false, parentElement: null }
+  const doc = { body, documentElement: { tagName: 'HTML' }, activeElement: active === 'body' ? body : active === 'editor' ? host : active, querySelector: (sel) => (sel === '#editor' ? host : null) }
+  host.getRootNode = () => doc
+  const sel = { rangeCount: 1, anchorNode: selection === 'editor' ? inside : body, focusNode: selection === 'editor' ? inside : body }
+  doc.defaultView = { getSelection: () => sel }
+  const previous = { document: globalThis.document, window: globalThis.window }
+  globalThis.document = doc
+  globalThis.window = doc.defaultView
+  try {
+    return await fn(inject.pageRichText)
+  } finally {
+    globalThis.document = previous.document
+    globalThis.window = previous.window
+  }
+}
+
+test('the page function: no selector and nothing focused is refused, never the first editor on the page', async () => {
+  await withPage({ active: 'body', selection: 'editor' }, (pageRichText) => {
+    assert.deepEqual(pageRichText({ phase: 'count' }), { ok: false, reason: 'nothing_focused' })
+  })
+})
+
+test('the page function: a write is refused when focus or the selection has left the editor', async () => {
+  const password = { tagName: 'INPUT', isContentEditable: false, parentElement: null }
+  await withPage({ active: password, selection: 'editor' }, (pageRichText) => {
+    const out = pageRichText({ phase: 'write', selector: '#editor', method: 'insertHTML', html: '<p>x</p>' })
+    assert.deepEqual(out, { ok: false, reason: 'focus_left_editor', why: 'focus_elsewhere' })
+  })
+  await withPage({ active: 'body', selection: 'body' }, (pageRichText) => {
+    const out = pageRichText({ phase: 'write', selector: '#editor', method: 'insertHTML', html: '<p>x</p>' })
+    assert.deepEqual(out, { ok: false, reason: 'focus_left_editor', why: 'selection_elsewhere' })
+  })
+  await withPage({ active: 'body', selection: 'editor' }, (pageRichText) => {
+    assert.deepEqual(pageRichText({ phase: 'focus', selector: '#editor' }), { ok: true, inside: false, why: 'focus_elsewhere' }, 'trusted keys need focus itself in the editor')
+  })
+  await withPage({ active: 'editor', selection: 'editor' }, (pageRichText) => {
+    assert.deepEqual(pageRichText({ phase: 'focus', selector: '#editor' }), { ok: true, inside: true, why: null })
+  })
+})
+
+test('the request is timed for the typing it may need, and one too large for a frame is refused unsent', async () => {
+  const { insertHtmlRequest, insertHtml } = await import('../mcp-server/rich-text.mjs')
+  const ten = Array.from({ length: 10 }, (_, n) => `<p>${n}</p>`).join('')
+  assert.equal(insertHtmlRequest({ profile: 'w', tab: 't', html: ten, method: 'paste' }).timeoutMs, 40_000)
+  assert.equal(insertHtmlRequest({ profile: 'w', tab: 't', html: ten }).timeoutMs, 40_000 + 10 * shared.RICH_TEXT.LINE_MS)
+  const long = Array.from({ length: 400 }, (_, n) => `<p>${n}</p>`).join('')
+  assert.equal(insertHtmlRequest({ profile: 'w', tab: 't', html: long }).timeoutMs, shared.TIMING.OP_TIMEOUT_MAX)
+  const sent = []
+  const client = { request: async (msg) => (sent.push(msg), { ok: true }) }
+  const wide = String.fromCharCode(0x4e00).repeat(400_000)
+  await assert.rejects(insertHtml(client, { profile: 'w', tab: 't', html: '<p>x</p>', text: wide }), /at most/)
+  assert.equal(sent.length, 0)
+})
+
+test('the summary names dropped content and a paste the page took without a change', async () => {
+  const { summarizeInsert } = await import('../mcp-server/rich-text.mjs')
+  const took = summarizeInsert({ landed: false, tried: [{ method: 'paste', claimed: true }], dropped: 1 }, { profile: 'w', tab: 't' })
+  assert.match(took, /took the insert/)
+  assert.match(took, /1 element\(s\)/)
+  assert.doesNotMatch(summarizeInsert({ landed: true, method: 'paste', formatted: true, added: {}, dropped: 0 }, { profile: 'w', tab: 't' }), /element/)
 })

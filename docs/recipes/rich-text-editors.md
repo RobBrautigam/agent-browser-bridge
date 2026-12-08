@@ -26,12 +26,19 @@ The answer, trimmed:
   "method": "paste",
   "family": "prosemirror",
   "expected": { "headings": 1, "li": 3, "bold": 1, "chars": 46 },
-  "added": { "headings": 1, "li": 3, "bold": 1, "paragraphs": 1, "chars": 46 }
+  "added": { "headings": 1, "li": 3, "bold": 1, "paragraphs": 4, "chars": 46 }
 }
 ```
 
-- `landed`: the editor changed. `formatted`: it kept every heading and list
-  item sent, and at least one bold run when bold was sent.
+`paragraphs` counts the editor's own `p` elements, so it can exceed what was
+sent: ProseMirror and TipTap wrap each list item's text in a `p`.
+
+- `landed`: the editor changed and holds more visible text than before.
+  `formatted`: it kept every heading and list item sent, and at least one
+  bold run when bold was sent (bold inside a heading or header cell is not
+  counted, on either side).
+- `dropped`: elements removed with their content (script, media, form
+  controls); the summary line says so when it is not zero.
 - `family`: the editor the target looks like (`prosemirror`, `tiptap`,
   `quill`, `slate`, `draftjs`, `ckeditor5`, `lexical`, or `contenteditable`).
 - `tried`: each method attempted, with its outcome and time.
@@ -43,11 +50,14 @@ The answer, trimmed:
 | `paste` | Dispatches a `paste` event whose `clipboardData` is a `DataTransfer` holding `text/html` and `text/plain`. If no editor cancels it, dispatches the `beforeinput` event of type `insertFromPaste` with the same `dataTransfer`, which is what a real paste fires next. The editor's own paste handling parses the HTML into its own structure. | 1 (page script) |
 | `insertHTML` | `document.execCommand('insertHTML')` at the selection. The browser writes the DOM; an editor that keeps its own model has to notice. | 1 |
 | `insertText` | The plain text through the debugger's `Input.insertText`, one line at a time with a trusted Enter between lines. Lands anywhere a person can type; carries no formatting. | 2 (debugger) |
-| `auto` | `paste`, then `insertHTML`, then `insertText`, stopping at the first that changed the editor. | |
+| `auto` | `paste`, then `insertHTML`, then `insertText`, moving on only when the page took nothing and nothing changed. | |
 
-`auto` never runs a second method after one that changed the editor, even
-when the formatting was not kept: a second method would put the content in a
-second time. If `landed` is true and `formatted` is false, undo in the editor
+`auto` never runs a second method after one the page took (an editor
+cancelled the paste to handle it, or `execCommand` acted) or one that changed
+the editor, even when the formatting was not kept or no change showed: a
+second method would put the content in a second time. A paste the page took
+with no change seen is read back for up to ten seconds, then reported as
+taken; read the page before retrying. If `landed` is true and `formatted` is false, undo in the editor
 (`browser_press_keys` with `Control+Z`, `trusted: true`) and retry with a
 named `method`.
 
@@ -80,7 +90,10 @@ level turns an `h3` into what it has, and one with no tables keeps their text.
 - `at: "selection"` (the default): where the caret or selection is, when it is
   inside the editor; otherwise the end of the target. Click into the editor
   first to choose the spot.
-- `at: "end"`: after the target's last text.
+- `at: "end"`: after the target's last visible, editable text (never inside
+  a `contenteditable="false"` island). When that text is a list item, most
+  editors continue the list; name a block after the list, or put an empty
+  paragraph there first, to start outside it.
 - `at: "replace"`: in place of the target element's text. Name the element
   that holds only what should go (a placeholder paragraph, a block), not the
   whole editor, unless the whole editor is meant.
@@ -88,6 +101,12 @@ level turns an `h3` into what it has, and one with no tables keeps their text.
   the top document, and `selector` is read inside it. With neither, focus is
   followed into same-origin frames. An editor in another site's frame is not
   reached.
+- With no `ref` or `selector`, something must have focus: a page where
+  nothing is focused is refused (`nothing_focused`), never guessed.
+- Focus can move between placing the caret and the write (a dialog, a
+  click). The write then refuses (`focus_left_editor`) and nothing is
+  written; `insertText` checks before every line and Enter that focus is
+  still in the editor and stops when it is not.
 
 ## What is kept from the HTML
 
@@ -97,15 +116,22 @@ Kept, with no attributes except the three noted: `h1` to `h6`, `p`, `div`,
 (`href`, http, https or mailto only), `table`, `thead`, `tbody`, `tfoot`,
 `tr`, `th` and `td` (`colspan`, `rowspan`), `caption`.
 
-Dropped with their content: `script`, `style`, frames, `object`, `embed`,
-`template`, `noscript`, form controls, `svg`, `math`, media. Any other tag
+Dropped with their content, up to their end tag: `script`, `style`, frames,
+`object`, `template`, `noscript`, form controls, `svg`, `math`, media. One
+that is void (`embed`), self-closed (`<svg/>`) or never closed goes alone, and
+what follows it is kept as usual. Any other tag
 (`span`, `font`, `img`) is dropped and its text kept. No `class`, `style`,
 `id`, event handler or data attribute reaches the page, and no image, so the
 insert makes the page fetch nothing.
 
 ## Limits
 
-- Up to 1,000,000 characters of HTML; `insertText` up to 5,000 lines.
+- Up to 200,000 characters of HTML, and one request (HTML and text, encoded)
+  under the broker's 1 MiB frame toward the browser; split longer content
+  into several inserts at `"end"`.
+- `insertText` up to 150 lines, at about 0.6 s a line (a focus check and
+  a trusted key or two). The request's time is sized from the line count; a
+  run that cannot finish before the deadline never starts.
 - A target must be an editable region (`contenteditable`). For an `input` or
   a `textarea`, use `browser_fill`.
 - Never into a password or one-time-code field, with or without a recorded

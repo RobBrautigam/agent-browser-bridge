@@ -1811,17 +1811,24 @@ export function tokenVerdict(token, { now = Date.now(), claims = null, maxLifeti
  * below before it reaches the page, the password guard runs with no grant,
  * and the target must be inside an editable region.
  *
- * `AUTO_ORDER` is the order mode "auto" tries. It stops at the first method
- * that changed the editor, formatted or not, because trying the next one after
- * a method that landed would put the content in twice.
+ * `AUTO_ORDER` is the order mode "auto" tries. It moves to the next method
+ * only when the page took nothing (no editor cancelled the paste, execCommand
+ * did nothing) and the editor did not change: trying the next one after a
+ * method the page took would put the content in twice.
+ *
+ * The limits are what one request can carry and finish: the HTML and its
+ * plain text travel in one frame under the broker's cap toward a browser, and
+ * "insertText" spends about LINE_MS on each line (a focus check and a trusted
+ * key or two), inside the longest time an operation may run.
  */
 export const RICH_TEXT = Object.freeze({
   MODE: 'html',
   METHODS: Object.freeze(['auto', 'paste', 'insertHTML', 'insertText']),
   AUTO_ORDER: Object.freeze(['paste', 'insertHTML', 'insertText']),
   AT: Object.freeze(['selection', 'end', 'replace']),
-  MAX_HTML_CHARS: 1_000_000,
-  MAX_TEXT_LINES: 5_000,
+  MAX_HTML_CHARS: 200_000,
+  MAX_TEXT_LINES: 150,
+  LINE_MS: 600,
   // Kept as they are, with no attributes but the three below.
   TAGS: Object.freeze([
     'p', 'div', 'br', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
@@ -1865,15 +1872,26 @@ const RICH_URL_INVISIBLE = new RegExp(
   'g'
 )
 
-function richDecode(s) {
-  return String(s).replace(/&(#x[0-9a-f]{1,6}|#[0-9]{1,7}|[a-z][a-z0-9]{1,31});?/gi, (whole, body) => {
+// The names a browser still reads with no semicolon (the legacy references).
+const RICH_LEGACY = new Set(['amp', 'lt', 'gt', 'quot', 'nbsp', 'copy', 'reg', 'middot', 'pound', 'yen', 'cent', 'deg', 'times', 'divide', 'sect', 'para'])
+
+// As a browser decodes: a named reference with no semicolon only when it is a
+// legacy one, and in an attribute not even then when '=' or a letter or digit
+// follows ("?a=1&copy=2" stays as written).
+function richDecode(s, inAttr = false) {
+  return String(s).replace(/&(#x[0-9a-f]{1,6}|#[0-9]{1,7}|[a-z][a-z0-9]{1,31})(;?)/gi, (whole, body, semi, at, str) => {
     if (body[0] === '#') {
       const code = body[1] === 'x' || body[1] === 'X' ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10)
       if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return RICH_CH(0xfffd)
       return String.fromCodePoint(code)
     }
-    const named = RICH_ENTITIES[body.toLowerCase()]
-    return named === undefined ? whole : named
+    const lower = body.toLowerCase()
+    const named = RICH_ENTITIES[lower]
+    if (named === undefined) return whole
+    if (semi) return named
+    if (!RICH_LEGACY.has(lower)) return whole
+    if (inAttr && /[=a-z0-9]/i.test(str[at + whole.length] || '')) return whole
+    return named
   })
 }
 
@@ -1883,12 +1901,21 @@ function richEscape(s) {
 
 /** The link a sanitized `a` may keep, or null: http, https or mailto only. */
 export function richSafeHref(raw) {
-  // What the browser would read: entities decoded, then every control
-  // character and space stripped, which is how "java&#x09;script:" hides.
-  const value = richDecode(raw).replace(RICH_URL_INVISIBLE, '')
-  const m = /^([a-z][a-z0-9+.-]*):/i.exec(value)
-  if (!m) return null
-  return RICH_TEXT.LINK_SCHEMES.includes(m[1].toLowerCase() + ':') ? value : null
+  const decoded = richDecode(raw, true)
+  // The scheme is judged on a copy with every control character, space and
+  // invisible mark stripped, which is how "java&#x09;script:" hides: a superset
+  // of what a URL parser strips.
+  const strict = decoded.replace(RICH_URL_INVISIBLE, '')
+  const m = /^([a-z][a-z0-9+.-]*):/i.exec(strict)
+  if (!m || !RICH_TEXT.LINK_SCHEMES.includes(m[1].toLowerCase() + ':')) return null
+  // What is written out is the link as a browser reads it: tabs and line
+  // breaks removed, controls and spaces trimmed from the ends, nothing else
+  // touched (a space inside a query stays). Its own scheme must be the one
+  // judged, or the link goes.
+  const value = decoded.replace(/[\t\n\r]/g, '').replace(new RegExp('^[' + RICH_CH(0) + '-' + RICH_CH(0x20) + ']+|[' + RICH_CH(0) + '-' + RICH_CH(0x20) + ']+$', 'g'), '')
+  const own = /^([a-z][a-z0-9+.-]*):/i.exec(value)
+  if (!own || own[1].toLowerCase() !== m[1].toLowerCase()) return null
+  return value
 }
 
 function richEmptyCounts() {
@@ -1906,13 +1933,18 @@ function richEmptyCounts() {
  * tokenizing difference from the browser's parser can change what is KEPT but
  * never let markup through. Comments, doctypes and processing instructions are
  * dropped; script, style, frames and the rest of DROP_WITH_CONTENT go with
- * their content; any other tag (span, font, img, input) is dropped and its
- * text kept. No `img` survives, so the insert can make the page fetch nothing.
+ * their content up to their end tag; one that is void, self-closed or never
+ * closed goes alone, so a stray tag never swallows the rest of the document.
+ * Any other tag (span, font, img, input) is dropped and its text kept. No `img`
+ * survives, so the insert can make the page fetch nothing.
  *
- * @returns {{ok:true, html:string, text:string, counts:object}|{ok:false, reason:string}}
+ * @returns {{ok:true, html:string, text:string, counts:object, dropped:number}|{ok:false, reason:string}}
  *   `text` is the plain text flavor of the same content (blocks on their own
- *   lines, list items marked), and `counts` what an editor that kept the
- *   formatting would show (RICH_TEXT.COUNTS).
+ *   lines, list items marked and indented by depth), `counts` what an editor
+ *   that kept the formatting would show (RICH_TEXT.COUNTS; a bold run is
+ *   counted outside headings and header cells, once it holds visible text, as
+ *   the read-back counts it), and `dropped` how many elements went with their
+ *   content.
  */
 export function sanitizeRichHtml(input) {
   if (typeof input !== 'string') return { ok: false, reason: 'not_a_string' }
@@ -1926,16 +1958,34 @@ export function sanitizeRichHtml(input) {
   const plain = []
   const stack = []
   const lists = []
+  // One entry per open b or strong: `skip` inside a heading or header cell,
+  // where the read-back does not count bold; `counted` once it held text.
+  const bolds = []
+  const voidDrops = new Set(['embed', 'frame'])
   const src = input
   let i = 0
+  let droppedCount = 0
 
   const addText = (raw) => {
     if (!raw) return
     const text = richDecode(raw).split(RICH_CH(0)).join('')
     if (!text) return
     out.push(richEscape(text))
-    plain.push(text)
-    counts.chars += text.replace(/\s/g, '').split(RICH_CH(0x200b)).join('').length
+    const visible = text.replace(/\s/g, '').split(RICH_CH(0x200b)).join('').length
+    counts.chars += visible
+    if (visible) {
+      const run = bolds.find((b) => !b.skip)
+      if (run && !run.counted) {
+        run.counted = true
+        counts.bold += 1
+      }
+    }
+    // Plain text collapses white space as a page shows it (a source line
+    // break inside a paragraph is a space), except inside pre.
+    let flat = stack.includes('pre') ? text : text.replace(/[ \t\n\r\f]+/g, ' ')
+    const prev = plain.length ? plain[plain.length - 1] : '\n'
+    if (/[ \t\n]$/.test(prev)) flat = flat.replace(/^ +/, '')
+    if (flat) plain.push(flat)
   }
   // A block starts and ends on a line of its own, and never adds a blank one.
   const lineBreak = () => {
@@ -1945,6 +1995,7 @@ export function sanitizeRichHtml(input) {
     out.push(`</${name}>`)
     if (blockEnd.has(name)) lineBreak()
     if (name === 'ol' || name === 'ul') lists.pop()
+    if (name === 'b' || name === 'strong') bolds.pop()
   }
 
   while (i < src.length) {
@@ -1979,6 +2030,7 @@ export function sanitizeRichHtml(input) {
     const name = src.slice(nameAt, j).toLowerCase()
     const attrs = []
     let complete = false
+    let selfClosed = false
     while (j < src.length) {
       const ch = src[j]
       if (ch === '>') {
@@ -1986,6 +2038,7 @@ export function sanitizeRichHtml(input) {
         j++
         break
       }
+      if (ch === '/' && src[j + 1] === '>') selfClosed = true
       if (/[\s/]/.test(ch)) {
         j++
         continue
@@ -2029,10 +2082,16 @@ export function sanitizeRichHtml(input) {
       continue
     }
     if (dropped.has(name)) {
+      // A void or self-closed one has no content to take; one never closed
+      // goes alone, and what follows it is read on as usual.
+      if (voidDrops.has(name) || selfClosed) continue
       const re = new RegExp(`</${name}(?=[\\s/>])[^>]*>`, 'ig')
       re.lastIndex = i
       const m = re.exec(src)
-      i = m ? m.index + m[0].length : src.length
+      if (m) {
+        i = m.index + m[0].length
+        droppedCount += 1
+      }
       continue
     }
     if (name === 'plaintext') break
@@ -2078,28 +2137,32 @@ export function sanitizeRichHtml(input) {
         plain.push(`${'  '.repeat(depth)}- `)
       }
     } else if (name === 'b' || name === 'strong') {
-      counts.bold += 1
+      bolds.push({ skip: stack.some((n) => n === 'th' || /^h[1-6]$/.test(n)), counted: false })
     } else if (name === 'p') {
       counts.paragraphs += 1
-    } else if (name === 'td' || name === 'th') {
+    } else if ((name === 'td' || name === 'th') && plain.length && !plain[plain.length - 1].endsWith('\n')) {
       plain.push('\t')
     }
   }
   while (stack.length) close(stack.pop())
 
+  // Trailing spaces go; a line's leading indent (a nested list) stays.
   const text = plain
     .join('')
-    .replace(/[ \t]*\n[ \t]*/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
-    .trim()
-  return { ok: true, html: out.join(''), text, counts }
+    .replace(/^\s+|\s+$/g, '')
+  return { ok: true, html: out.join(''), text, counts, dropped: droppedCount }
 }
 
 /**
  * What an insert did, from the editor's counts before and after it.
  *
- * `landed` is whether the editor changed at all: an editor that ignored the
- * event leaves every count where it was. `formatted` is whether it kept the
+ * `landed` is whether the editor changed AND holds more visible text than its
+ * baseline: an editor that ignored the event leaves every count where it was,
+ * and one that only deleted (or a collaborator's deletion) adds no text. A
+ * "replace" whose new content counts exactly as the old one did reads as not
+ * landed; the caller's read of the page settles that case. `formatted` is whether it kept the
  * formatting the HTML asked for: every heading and list item, and at least one
  * bold run when the HTML had bold (editors merge adjacent runs). With
  * `replaced`, the counts of the content the insert replaced, the baseline is
@@ -2112,7 +2175,7 @@ export function richVerdict(expected, before, after, replaced = null) {
     const base = num(before, k) - (replaced ? num(replaced, k) : 0)
     added[k] = num(after, k) - Math.max(0, base)
   }
-  const landed = RICH_TEXT.COUNTS.some((k) => num(after, k) !== num(before, k))
+  const landed = RICH_TEXT.COUNTS.some((k) => num(after, k) !== num(before, k)) && added.chars > 0
   const formatted =
     landed &&
     added.headings >= num(expected, 'headings') &&
