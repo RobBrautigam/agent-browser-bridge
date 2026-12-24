@@ -81,19 +81,25 @@ details, is [Install](#install) below.
 git clone https://github.com/RobBrautigam/agent-browser-bridge.git
 cd agent-browser-bridge
 npm ci
-npm test                              # optional: the unit suite, no browser needed
+npm test
 ```
+
+`npm test` is optional: it is the unit suite, and needs no browser. On Windows, run these in Git Bash (it
+comes with Git) if PowerShell answers that running scripts is disabled.
 
 1. Load `extension/` unpacked in each browser profile you want reachable
    (`chrome://extensions`, Developer mode, Load unpacked). Keep the clone where
    it is afterwards: the folder's path is the extension's ID.
-2. Register and start the pieces, once per machine:
+2. Register and start the pieces, once per machine: the native messaging host,
+   the always-on broker (no admin rights), the MCP server for Claude Code (add
+   `--client cursor` or `--client codex` for those), then the doctor, which runs
+   every check and names the fix for any that fails:
 
    ```bash
-   node scripts/install-host.mjs      # the native messaging host
-   node scripts/install-broker.mjs    # the always-on broker (no admin rights)
-   node scripts/install-mcp.mjs       # the MCP server, for Claude Code (--client cursor | codex)
-   node scripts/doctor.mjs            # every check, and the fix for any that fails
+   node scripts/install-host.mjs
+   node scripts/install-broker.mjs
+   node scripts/install-mcp.mjs
+   node scripts/doctor.mjs
    ```
 
 3. Start a new agent session and try a first prompt:
