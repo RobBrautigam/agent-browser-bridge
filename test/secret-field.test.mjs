@@ -201,6 +201,24 @@ test('a receipt that is missing, unlined, outside the folder or not a drop file 
   assert.match(unconfigured.problem, /no account-word folder is configured/)
 })
 
+test('the check reads its line strictly', () => {
+  const read = (body) => readAccountWord(writeDrop('2026-12-25-drop-1.md', body), { folder: DROPS })
+  for (const end of ['\n', '\r\n', '\r', '\u2028', '\u2029', '\v', '\f', '\u0085']) {
+    for (const lines of [
+      ['ACCOUNT WORD:', '', 'Ledgerly and more'],
+      ['ACCOUNT WORD: ', 'Ledgerly and more'],
+      ['**ACCOUNT WORD:**', 'Ledgerly and more'],
+      ['ACCOUNT WORD', ': Ledgerly'],
+      ['ACCOUNT', 'WORD: Ledgerly'],
+    ]) {
+      const got = read(lines.join(end))
+      assert.equal(got.services, undefined, JSON.stringify(lines.join(end)))
+    }
+    assert.deepEqual(read(['# A drop', '', 'ACCOUNT WORD: Ledgerly', 'and more'].join(end)).services, ['ledgerly'])
+    assert.deepEqual(read(['ACCOUNT WORD:', '> - **ACCOUNT  WORD** :\tthe Paywell account'].join(end)).services, ['paywell'])
+  }
+})
+
 test('a receipt that is a directory or too large is refused', () => {
   fs.mkdirSync(path.join(DROPS, 'dir.md'), { recursive: true })
   assert.match(readAccountWord('dir.md', { folder: DROPS }).problem, /not a file/)
