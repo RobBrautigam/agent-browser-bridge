@@ -47,7 +47,9 @@ const RECEIPT_PATH_MAX = 1_024
 /** The largest drop file read, in bytes. */
 const RECEIPT_BYTES_MAX = 256 * 1024
 
-const WORD_LINE = /^[\s>*_`-]*ACCOUNT\s+WORD\s*\**\s*:\s*\**\s*(.+)$/gm
+const WORD_LINE = /^[\s>*_`-]*ACCOUNT\s+WORD\s*\**\s*:\s*\**\s*(.+)$/
+/** Where a line ends. WORD_LINE is matched on one line at a time. */
+const LINE_END = /[\n\v\f\r\u0085\u2028\u2029]/
 const LEADING = /^(?:(?:the|a|an|one|new|his|her|their|my|our|your|[\p{L}\p{N}_-]+['’]s)\s+)+/iu
 const NOT_A_SERVICE = Object.freeze([
   'the', 'a', 'an', 'one', 'new', 'his', 'her', 'their', 'my', 'our', 'your',
@@ -150,7 +152,8 @@ export function readAccountWord(receipt, settings = loadAccountWordSettings()) {
     return problem('it could not be read.')
   }
   const ignoreWords = settings.ignoreWords || []
-  const services = [...new Set([...body.matchAll(WORD_LINE)].map((m) => serviceOf(m[1], { ignoreWords })).filter(Boolean))]
+  const named = body.split(LINE_END).map((line) => WORD_LINE.exec(line)).filter(Boolean)
+  const services = [...new Set(named.map((m) => serviceOf(m[1], { ignoreWords })).filter(Boolean))]
   if (services.length === 0) return problem('it carries no ACCOUNT WORD line naming a service.')
   return { file, services }
 }

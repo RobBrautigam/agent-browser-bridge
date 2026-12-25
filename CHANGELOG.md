@@ -11,6 +11,17 @@ replaces the one-time steps in the earlier entries.
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-25
+
+### Security
+
+- The account word check reads its line more strictly.
+
+### Upgrading
+
+- A pull, then a broker restart as in the 1.0.0 Upgrading section. The
+  extension's code is unchanged, so no profile needs a reload.
+
 ## [1.7.0] - 2026-12-08
 
 Formatted text into a rich text editor at paste speed, read back in the same
