@@ -287,3 +287,53 @@ test('the rules the page reads by are the guard\'s own, on both sides', () => {
   assert.deepEqual(mirror.SECRET_FIELD_RULES, shared.SECRET_FIELD_RULES)
   assert.deepEqual(JSON.parse(JSON.stringify(shared.SECRET_FIELD_RULES)), shared.SECRET_FIELD_RULES, 'it crosses into a page as JSON')
 })
+
+const typed = (attrs, value, more = {}) => new FakeElement('input', attrs, { value, ...more })
+const html = (ops) => ops.runOp('readPage', { tab: 1, format: 'html' })
+const evalIn = async (ops, expression) => (await ops.runOp('evalJs', { tab: 1, expression })).value
+
+test('html: a password inside another box\'s password leaves no tail', async () => {
+  await withPage([typed({ type: 'password' }, 'Winter2025'), typed({ type: 'password', value: 'Winter2025!x9Q' }, 'Winter2025!x9Q')], async (ops) => {
+    assert.ok(!(await html(ops)).content.includes('x9Q'))
+  }, { extra: '<script>var a="Winter2025!x9Q"</script>' })
+})
+
+test('a form\'s own encoding and a script\'s \\u form are hidden in both reads', async () => {
+  const value = 'my <pass>&word!'
+  const spelled = [new URLSearchParams([['p', value]]).toString(), 'my \\u003cpass\\u003e\\u0026word!']
+  for (const text of spelled) {
+    await withPage([typed({ type: 'password' }, value)], async (ops) => {
+      assert.ok(!(await html(ops)).content.includes(text.replace('p=', '')), text)
+      assert.ok(!String(await evalIn(ops, JSON.stringify(text))).includes('word'), text)
+    }, { extra: `<script>${text}</script>` })
+  }
+})
+
+test('a lone surrogate in the box does not fail the html read', async () => {
+  await withPage([typed({ type: 'password' }, 'abcd\ud800')], async (ops) => assert.equal((await html(ops)).ok, true))
+})
+
+test('snapshot: a secret text area is not named by what it holds', async () => {
+  await withPage([new FakeElement('textarea', { name: 'passphrase' }, { value: SECRET, text: SECRET })], async (ops) => {
+    const got = await ops.runOp('readPage', { tab: 1, format: 'snapshot' })
+    assertHidden(got)
+    assert.equal(got.elements[0].masked, true)
+  })
+})
+
+test('a hidden switch and an email box are not password boxes; a hidden copy of a password is', async () => {
+  const flags = [typed({ type: 'hidden', name: 'show_password', value: 'true' }, 'true'), typed({ type: 'email', id: 'reset-password-email', value: EMAIL }, EMAIL)]
+  await withPage(flags, async (ops) => {
+    const { content } = await html(ops)
+    assert.ok(content.includes('ready:true') && content.includes(EMAIL))
+    assert.equal(await evalIn(ops, 'JSON.stringify({ ready: true })'), '{"ready":true}')
+  }, { extra: '<script>ready:true</script>' })
+  await withPage([typed({ type: 'hidden', name: 'password', value: SECRET }, SECRET)], async (ops) => assertHidden(await html(ops)))
+})
+
+test('eval: a three-digit code is hidden in quotes, and a one-digit code hides no plain number', async () => {
+  await withPage([typed({ type: 'text', name: 'otp' }, '3'), typed({ type: 'password', name: 'cvv' }, '739')], async (ops) => {
+    assert.equal(await evalIn(ops, 'JSON.stringify({ cvv: "739" })'), '{"cvv":"[hidden: password box]"}')
+    assert.deepEqual(await evalIn(ops, '({ rows: 3 })'), { rows: 3 })
+  })
+})

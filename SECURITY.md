@@ -214,7 +214,9 @@ therefore refused with `E_SECRET_FIELD` unless the agent session carries a
 
 - **Reading one.** What such a field holds is never returned: a snapshot marks
   it and gives no value, HTML comes back with `[hidden: password box]` in its
-  place, and so does an evaluated expression's answer or error. A screenshot
+  place, and so does an evaluated expression's answer or error. The limit: a
+  value under four characters inside a longer answer is hidden only where it is
+  three characters in double quotes. A screenshot
   is a picture of the page: a password the page shows as text is in it.
 
 What it does not defend, stated plainly:

@@ -2133,8 +2133,11 @@ function hideSecrets(answer, secrets) {
     const html = v.replace(/&/g, '&amp;')
     for (const form of [v, html, html.replace(/"/g, '&quot;'), html.replace(/</g, '&lt;').replace(/>/g, '&gt;'),
       html.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'), JSON.stringify(v).slice(1, -1)]) inside.add(form)
+    const json = JSON.stringify(v).slice(1, -1)
+    const hex = (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')
+    inside.add(json.replace(/[<>&']/g, hex)).add(json.replace(/[<>&']/g, (c) => '\\u' + hex(c).slice(2).toUpperCase()))
     try {
-      inside.add(encodeURIComponent(v))
+      inside.add(encodeURIComponent(v)).add(new URLSearchParams([['', v]]).toString().slice(1))
     } catch (_e) {
       /* a lone surrogate has no encoded form */
     }
@@ -2152,9 +2155,12 @@ function hideSecrets(answer, secrets) {
     }
     return s
   }
+  // Three characters, a card's security code, are hidden inside a text where they stand in quotes.
+  const quoted = [...secrets].filter((v) => v.length === 3).map((v) => `"${v}"`)
+  const inText = (s) => quoted.reduce((t, q) => t.split(q).join(`"${HIDDEN}"`), forms.reduce((t, form) => t.split(form).join(HIDDEN), s))
   const clean = (v) => {
-    if (typeof v === 'number') return secrets.has(String(v)) ? HIDDEN : v
-    if (typeof v === 'string') return secrets.has(v) ? HIDDEN : half(forms.reduce((s, form) => s.split(form).join(HIDDEN), v))
+    if (typeof v === 'number') return String(v).length >= 4 && secrets.has(String(v)) ? HIDDEN : v
+    if (typeof v === 'string') return secrets.has(v) ? HIDDEN : half(inText(v))
     if (Array.isArray(v)) return v.map(clean)
     if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [clean(k), clean(x)]))
     return v

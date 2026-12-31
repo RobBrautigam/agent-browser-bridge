@@ -93,7 +93,9 @@ export function pageReadHtml(payload) {
     const at = (n) => String((el.getAttribute && el.getAttribute(n)) || '')
     const type = (at('type') || String(el.type || '')).toLowerCase()
     if (type === 'password') return true
-    if (/^(submit|button|reset|image|checkbox|radio|range|color|file)$/.test(type)) return false
+    if (/^(submit|button|reset|image|checkbox|radio|range|color|file|email)$/.test(type)) return false
+    // A hidden switch such as show_password=true is no password; a hidden copy of one still is.
+    if (type === 'hidden' && /^(true|false|yes|no|on|off|null|none|\d{0,3})$/i.test(String(el.value || ''))) return false
     if (!rules) return false
     if (at('autocomplete').toLowerCase().split(/\s+/).some((t) => rules.autocomplete.includes(t))) return true
     const label = Array.prototype.map.call(el.labels || [], (l) => l.textContent || '')
@@ -115,6 +117,7 @@ export function pageReadHtml(payload) {
 
   const HIDDEN = '[hidden: password box]'
   let html = document.documentElement ? document.documentElement.outerHTML || '' : ''
+  const spelled = new Set()
   for (const el of Array.prototype.filter.call(document.querySelectorAll('input,textarea'), isSecret)) {
     const tag = el.outerHTML || ''
     const blank = tag
@@ -127,10 +130,19 @@ export function pageReadHtml(payload) {
       const escaped = v.replace(/&/g, '&amp;').replace(/\u00a0/g, '&nbsp;')
       const forms = [v, escaped, escaped.replace(/"/g, '&quot;'), escaped.replace(/</g, '&lt;').replace(/>/g, '&gt;')]
       forms.push(escaped.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'))
-      forms.push(JSON.stringify(v).slice(1, -1), encodeURIComponent(v))
-      for (const form of new Set(forms)) html = html.split(form).join(HIDDEN)
+      const json = JSON.stringify(v).slice(1, -1)
+      const hex = (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')
+      forms.push(json, json.replace(/[<>&']/g, hex), json.replace(/[<>&']/g, (c) => '\\u' + hex(c).slice(2).toUpperCase()))
+      try {
+        forms.push(encodeURIComponent(v), new URLSearchParams([['', v]]).toString().slice(1))
+      } catch (_e) {
+        /* a lone surrogate has no encoded form */
+      }
+      for (const form of forms) spelled.add(form)
     }
   }
+  // The longest first over every box, so one box's value inside another's leaves no tail behind.
+  for (const form of [...spelled].sort((a, b) => b.length - a.length)) html = html.split(form).join(HIDDEN)
   const total = html.length
   const start = Math.max(0, Math.min(Number(cursor) || 0, total))
   const content = maxChars > 0 ? html.slice(start, start + maxChars) : html.slice(start)
@@ -168,7 +180,9 @@ export function pageSnapshot(payload) {
     const at = (n) => String((el.getAttribute && el.getAttribute(n)) || '')
     const type = (at('type') || String(el.type || '')).toLowerCase()
     if (type === 'password') return true
-    if (/^(submit|button|reset|image|checkbox|radio|range|color|file)$/.test(type)) return false
+    if (/^(submit|button|reset|image|checkbox|radio|range|color|file|email)$/.test(type)) return false
+    // A hidden switch such as show_password=true is no password; a hidden copy of one still is.
+    if (type === 'hidden' && /^(true|false|yes|no|on|off|null|none|\d{0,3})$/i.test(String(el.value || ''))) return false
     if (!rules) return false
     if (at('autocomplete').toLowerCase().split(/\s+/).some((t) => rules.autocomplete.includes(t))) return true
     const label = Array.prototype.map.call(el.labels || [], (l) => l.textContent || '')
@@ -295,7 +309,7 @@ export function pageSnapshot(payload) {
       if ((t === 'submit' || t === 'button' || t === 'reset') && el.value) return clean(el.value)
     }
 
-    const inner = clean(el.innerText || el.textContent || '')
+    const inner = isSecret(el) ? '' : clean(el.innerText || el.textContent || '') // a textarea's text is what it holds
     if (inner) return inner
 
     for (const attr of ['placeholder', 'title', 'alt', 'name', 'value']) {
@@ -504,7 +518,7 @@ export function pageClick(payload) {
     selector,
     fired,
     tag: el.tagName.toLowerCase(),
-    text: String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+    text: /^textarea$/i.test(el.tagName) ? '' : String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120),
     href: el.tagName.toLowerCase() === 'a' ? String(el.href || '').slice(0, 200) : undefined,
   }
 }
@@ -812,7 +826,7 @@ export function pageWaitCheck(payload) {
           found: true,
           matches: nodes.length,
           tag: el.tagName.toLowerCase(),
-          text: String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120),
+          text: /^textarea$/i.test(el.tagName) ? '' : String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120),
           readyState: document.readyState,
         }
       }
@@ -1457,7 +1471,9 @@ export function pageSecretValues(payload) {
     const at = (n) => String((el.getAttribute && el.getAttribute(n)) || '')
     const type = (at('type') || String(el.type || '')).toLowerCase()
     if (type === 'password') return true
-    if (/^(submit|button|reset|image|checkbox|radio|range|color|file)$/.test(type)) return false
+    if (/^(submit|button|reset|image|checkbox|radio|range|color|file|email)$/.test(type)) return false
+    // A hidden switch such as show_password=true is no password; a hidden copy of one still is.
+    if (type === 'hidden' && /^(true|false|yes|no|on|off|null|none|\d{0,3})$/i.test(String(el.value || ''))) return false
     if (!rules) return false
     if (at('autocomplete').toLowerCase().split(/\s+/).some((t) => rules.autocomplete.includes(t))) return true
     const label = Array.prototype.map.call(el.labels || [], (l) => l.textContent || '')
