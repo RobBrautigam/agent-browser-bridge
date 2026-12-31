@@ -212,10 +212,16 @@ therefore refused with `E_SECRET_FIELD` unless the agent session carries a
   itself. The audit line records the receipt's file name, never its path or
   contents.
 
+- **Reading one.** What such a field holds is never returned: a snapshot marks
+  it and gives no value, HTML comes back with `[hidden: password box]` in its
+  place, and so does an evaluated expression's answer or error. A screenshot
+  is a picture of the page: a password the page shows as text is in it.
+
 What it does not defend, stated plainly:
 
 - **An armed profile.** `browser_eval_js` runs arbitrary JavaScript, which can
-  set any field. Arming is its own human-gated step; keep `bridge_arm` off
+  set any field, and can hand back a field's value rebuilt in another form
+  (reversed, split into letters), which is not recognized. Arming is its own human-gated step; keep `bridge_arm` off
   every auto-approve list.
 - **An agent that can write files.** The broker believes any `.md` file in the
   folder that carries the line, and a receipt never expires. An agent with

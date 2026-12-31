@@ -1,0 +1,289 @@
+/**
+ * What is in a password box is never returned, by any read.
+ *
+ * A saved password filled into a sign-in page came back to an agent from a
+ * page read. The snapshot already left out the live value of a
+ * `type="password"` input; these are the ways round that it did not cover:
+ *
+ *   - the box's `value` ATTRIBUTE, used as its name when it has no label
+ *   - the page's HTML, which prints that attribute (React keeps it in step
+ *     with what is typed or filled)
+ *   - a box a "show password" button turned into a text box
+ *   - an evaluated expression, whatever shape it hands the value back in
+ *
+ * The page functions run here as they are, against a small fake page, and the
+ * assertions read the whole answer an agent would get.
+ */
+
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import * as shared from '../shared/protocol.mjs'
+import * as mirror from '../extension/lib/protocol.js'
+
+const PAGE = 'https://site.example/login'
+const SECRET = 'hunter2&"Zebra"'
+const EMAIL = 'someone@site.example'
+
+const escapeAttr = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;')
+
+class FakeElement {
+  constructor(tag, attrs = {}, { value, text = '', labels = [], shadow = null, frame = null } = {}) {
+    this.nodeType = 1
+    this.tagName = tag.toUpperCase()
+    this.attrs = { ...attrs }
+    this.live = value
+    this.text = text
+    this.labels = labels.map((t) => ({ innerText: t, textContent: t }))
+    this.shadowRoot = shadow
+    this.contentDocument = frame
+    this.parentElement = null
+    this.children = []
+    this.isContentEditable = false
+    this.disabled = false
+    this.readOnly = false
+  }
+  get id() {
+    return this.attrs.id || ''
+  }
+  get type() {
+    return this.attrs.type || (this.tagName === 'INPUT' ? 'text' : '')
+  }
+  get value() {
+    return this.tagName === 'INPUT' || this.tagName === 'TEXTAREA' ? (this.live ?? this.attrs.value ?? '') : undefined
+  }
+  set value(v) {
+    this.live = String(v)
+  }
+  get innerText() {
+    return this.text
+  }
+  get textContent() {
+    return this.text
+  }
+  get outerHTML() {
+    const tag = this.tagName.toLowerCase()
+    const attrs = Object.entries(this.attrs).map(([k, v]) => ` ${k}="${escapeAttr(v)}"`).join('')
+    return tag === 'input' ? `<input${attrs}>` : `<${tag}${attrs}>${this.text}</${tag}>`
+  }
+  getAttribute(name) {
+    return name in this.attrs ? this.attrs[name] : null
+  }
+  hasAttribute(name) {
+    return name in this.attrs
+  }
+  getBoundingClientRect() {
+    return { left: 10, top: 10, width: 200, height: 30, right: 210, bottom: 40 }
+  }
+  checkVisibility() {
+    return true
+  }
+  closest() {
+    return null
+  }
+  matches() {
+    return true
+  }
+  scrollIntoView() {}
+  focus() {}
+  dispatchEvent() {}
+}
+
+function fakeDocument(elements, { extra = '' } = {}) {
+  const pick = (selector) => {
+    if (selector.startsWith('#')) return elements.filter((el) => el.id === selector.slice(1))
+    if (selector === '*') return elements
+    if (selector === 'input,textarea') return elements.filter((el) => ['INPUT', 'TEXTAREA'].includes(el.tagName))
+    if (selector.includes('a[href]')) return elements
+    return elements.slice(0, 1)
+  }
+  return {
+    title: 'Sign in',
+    readyState: 'complete',
+    activeElement: null,
+    hasFocus: () => true,
+    body: { innerText: 'Sign in to continue', textContent: 'Sign in to continue' },
+    documentElement: {
+      scrollHeight: 900,
+      get outerHTML() {
+        return `<html><body>${elements.map((el) => el.outerHTML).join('')}${extra}</body></html>`
+      },
+    },
+    getElementById: (id) => elements.find((el) => el.id === id) || null,
+    querySelector: (s) => pick(s)[0] || null,
+    querySelectorAll: (s) => pick(s),
+  }
+}
+
+/** A sign-in page: an email box, and the password box each test asks for. */
+const email = () => new FakeElement('input', { type: 'email', id: 'email', name: 'email', value: EMAIL }, { labels: ['Email'] })
+
+async function withPage(elements, fn, { csp = false, extra = '' } = {}) {
+  const page = {
+    document: fakeDocument(elements, { extra }),
+    location: { href: PAGE },
+    window: { scrollX: 0, scrollY: 0, innerHeight: 800, innerWidth: 1200, getComputedStyle: () => ({ opacity: '1' }) },
+  }
+  const chrome = {
+    runtime: { lastError: null },
+    tabs: { get: async (id) => ({ id, windowId: 1, url: PAGE, status: 'complete' }), query: async () => [] },
+    storage: { session: { get: async () => ({}), set: async () => {}, remove: async () => {} } },
+    scripting: {
+      async executeScript({ func, args }) {
+        // A page whose CSP refuses eval: the wrapper runs, the string does not.
+        if (csp && func.name === 'pageEval') return [{ frameId: 0, result: { ok: false, reason: 'csp', error: 'unsafe-eval' } }]
+        return [{ frameId: 0, result: await func(...(args || [])) }]
+      },
+    },
+    debugger: {
+      attach: (_t, _v, cb) => cb(),
+      detach: (_t, cb) => cb(),
+      sendCommand(_t, method, params, cb) {
+        if (method !== 'Runtime.evaluate') return cb({})
+        const value = new Function(`return (${params.expression});`)()
+        return cb({ result: { type: typeof value, value } })
+      },
+    },
+  }
+  const before = { chrome: globalThis.chrome, document: globalThis.document, location: globalThis.location, window: globalThis.window }
+  Object.assign(globalThis, page, { chrome })
+  try {
+    const ops = await import(`../extension/lib/ops.js?passwordbox=${Math.random()}`)
+    return await fn(ops)
+  } finally {
+    Object.assign(globalThis, before)
+  }
+}
+
+/** No spelling of the secret anywhere in an answer. */
+function assertHidden(answer, secret = SECRET) {
+  const said = typeof answer === 'string' ? answer : JSON.stringify(answer)
+  for (const form of [secret, escapeAttr(secret), JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)]) {
+    assert.ok(!said.includes(form), `the answer holds what is in the password box: ${said.slice(0, 400)}`)
+  }
+  assert.ok(!said.includes('hunter2'), `a part of it is there: ${said.slice(0, 400)}`)
+}
+
+const FILLED = () => new FakeElement('input', { type: 'password', value: SECRET }, { value: SECRET })
+const SHOWN = () =>
+  new FakeElement('input', { type: 'text', id: 'pw', autocomplete: 'current-password', value: SECRET }, { value: SECRET })
+const SHOWN_BY_NAME = () => new FakeElement('input', { type: 'text', id: 'x1', name: 'userPassword' }, { value: SECRET })
+
+const BOXES = [
+  ['a filled box with no label', FILLED],
+  ['a box a show button turned into text, by its autocomplete', SHOWN],
+  ['a box a show button turned into text, by its name', SHOWN_BY_NAME],
+]
+
+for (const [what, box] of BOXES) {
+  test(`snapshot: ${what} comes back marked, with nothing it holds`, async () => {
+    await withPage([email(), box()], async (ops) => {
+      const got = await ops.runOp('readPage', { tab: 1, format: 'snapshot' })
+      assert.equal(got.total, 2)
+      assertHidden(got)
+      assert.equal(got.elements[1].masked, true)
+      assert.equal(got.elements[1].value, undefined)
+      assert.equal(got.elements[0].value, EMAIL, 'an ordinary box still says what is in it')
+    })
+  })
+
+  test(`html: ${what} comes back with its value hidden`, async () => {
+    await withPage([email(), box()], async (ops) => {
+      const got = await ops.runOp('readPage', { tab: 1, format: 'html' })
+      assertHidden(got)
+      assert.ok(got.content.includes(`value="${EMAIL}"`), 'the rest of the page is as it was')
+      assert.equal(got.total, got.content.length, 'the length is of what was returned')
+    }, { extra: `<script>window.s={"p":${JSON.stringify(SECRET)}}</script>` })
+  })
+
+  test(`eval: ${what} is hidden however the script hands it back`, async () => {
+    const box1 = 'document.querySelectorAll("*")[1]'
+    for (const expression of [
+      `${box1}.value`,
+      `${box1}.outerHTML`,
+      `({ a: [{ b: "it is " + ${box1}.value }] })`,
+      `({ [${box1}.value]: 1 })`,
+      `JSON.stringify({ v: ${box1}.value })`,
+      `encodeURIComponent(${box1}.value)`,
+      `((el) => { const v = el.value; el.value = ""; delete el.attrs.value; return v })(${box1})`,
+      `((el) => { el.value = "typed-Zebra-9"; return el.value })(${box1})`,
+    ]) {
+      for (const csp of [false, true]) {
+        await withPage([email(), box()], async (ops) => {
+          const got = await ops.runOp('evalJs', { tab: 1, expression })
+          assertHidden(got)
+          assertHidden(got, 'typed-Zebra-9')
+          assert.equal(got.via, csp ? 'cdp' : 'scripting')
+        }, { csp })
+      }
+    }
+  })
+}
+
+test('eval: a script that throws the value has it hidden in the error', async () => {
+  await withPage([email(), FILLED()], async (ops) => {
+    const expression = '(() => { throw new Error("bad: " + document.querySelectorAll("*")[1].value) })()'
+    await assert.rejects(ops.runOp('evalJs', { tab: 1, expression }), (err) => {
+      assertHidden(err.message)
+      return /Expression threw: bad: /.test(err.message)
+    })
+  })
+})
+
+test('eval: a box in a shadow root or a same-site frame is read for hiding too', async () => {
+  const shadow = new FakeElement('sign-in', {}, { shadow: fakeDocument([FILLED()]) })
+  const frame = new FakeElement('iframe', {}, { frame: fakeDocument([FILLED()]) })
+  for (const [host, inner] of [[shadow, 'shadowRoot'], [frame, 'contentDocument']]) {
+    await withPage([host], async (ops) => {
+      assertHidden(await ops.runOp('evalJs', { tab: 1, expression: `document.querySelectorAll("*")[0].${inner}.querySelectorAll("*")[0].value` }))
+    })
+  }
+})
+
+test('eval: a long answer cut short inside the value leaves no part of it', async () => {
+  await withPage([email(), FILLED()], async (ops) => {
+    // pageEval cuts a text at 20,000 characters: here in the middle of the value.
+    const expression = `"x".repeat(20000 - 9) + document.querySelectorAll("*")[1].value`
+    const { value } = await ops.runOp('evalJs', { tab: 1, expression })
+    assert.ok(value.endsWith('x[hidden: password box]...[truncated]'), value.slice(-60))
+  })
+})
+
+test('eval: an answer with no password in it is untouched, and a short one hides only itself', async () => {
+  await withPage([email(), new FakeElement('input', { type: 'password' }, { value: 'on' })], async (ops) => {
+    assert.equal((await ops.runOp('evalJs', { tab: 1, expression: '"one button is on the page"' })).value, 'one button is on the page')
+    assert.deepEqual((await ops.runOp('evalJs', { tab: 1, expression: '({ n: 3, ok: true, none: null })' })).value, { n: 3, ok: true, none: null })
+    assert.notEqual((await ops.runOp('evalJs', { tab: 1, expression: 'document.querySelectorAll("*")[1].value' })).value, 'on')
+  })
+  await withPage([new FakeElement('input', { type: 'text', name: 'pin' }, { value: '4821' })], async (ops) => {
+    assert.notEqual((await ops.runOp('evalJs', { tab: 1, expression: 'Number(document.querySelectorAll("*")[0].value)' })).value, 4821)
+  })
+})
+
+test('a button whose words name a password keeps its words', async () => {
+  const button = new FakeElement('input', { type: 'submit', id: 'reset-password', value: 'Reset password' })
+  await withPage([button], async (ops) => {
+    const [got] = (await ops.runOp('readPage', { tab: 1, format: 'snapshot' })).elements
+    assert.equal(got.name, 'Reset password')
+    assert.equal(got.masked, undefined)
+    assert.match((await ops.runOp('readPage', { tab: 1, format: 'html' })).content, /value="Reset password"/)
+  })
+})
+
+test('a fill into a shown password box does not repeat what it holds', async () => {
+  await withPage([SHOWN()], async (ops) => {
+    globalThis.HTMLInputElement = FakeElement
+    globalThis.Event = globalThis.Event || class {}
+    const accountWordGrant = { file: '2026-01-01-note-1.md', services: ['site.example'] }
+    const got = await ops.runOp('fill', { tab: 1, selector: '#pw', value: SECRET, accountWordGrant })
+    assert.equal(got.ok, true)
+    assertHidden(got)
+    assert.equal(got.masked, true)
+    delete globalThis.HTMLInputElement
+  })
+})
+
+test('the rules the page reads by are the guard\'s own, on both sides', () => {
+  assert.deepEqual(mirror.SECRET_FIELD_RULES, shared.SECRET_FIELD_RULES)
+  assert.deepEqual(JSON.parse(JSON.stringify(shared.SECRET_FIELD_RULES)), shared.SECRET_FIELD_RULES, 'it crosses into a page as JSON')
+})

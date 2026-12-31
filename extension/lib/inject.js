@@ -76,10 +76,61 @@ export function pageReadText(payload) {
   }
 }
 
-/** Serialized DOM, sliced by the same character cursor as pageReadText. */
+/**
+ * Serialized DOM, sliced by the same character cursor as pageReadText.
+ *
+ * What is in a password box is taken out before the slice: the `value`
+ * attribute of the box's own tag (a framework keeps it in step with what was
+ * typed or filled), and the same characters anywhere else in the page.
+ */
 export function pageReadHtml(payload) {
-  const { maxChars = 0, cursor = 0 } = payload || {}
-  const html = document.documentElement ? document.documentElement.outerHTML || '' : ''
+  const { maxChars = 0, cursor = 0, rules = null } = payload || {}
+  // A password or one-time-code box, by the guard's own rules (SECRET_FIELD_RULES,
+  // passed in): "show password" turns the type into text, so the type alone is not enough.
+  const isSecret = (el) => {
+    const tag = String(el.tagName || '').toLowerCase()
+    if (tag !== 'input' && tag !== 'textarea') return false
+    const at = (n) => String((el.getAttribute && el.getAttribute(n)) || '')
+    const type = (at('type') || String(el.type || '')).toLowerCase()
+    if (type === 'password') return true
+    if (/^(submit|button|reset|image|checkbox|radio|range|color|file)$/.test(type)) return false
+    if (!rules) return false
+    if (at('autocomplete').toLowerCase().split(/\s+/).some((t) => rules.autocomplete.includes(t))) return true
+    const label = Array.prototype.map.call(el.labels || [], (l) => l.textContent || '')
+    for (const id of at('aria-labelledby').split(/\s+/).filter(Boolean)) {
+      const n = document.getElementById(id)
+      if (n) label.push(n.textContent || '')
+    }
+    label.push(at('aria-label'), at('placeholder'), at('title'))
+    return [at('name'), at('id'), label.join(' ')].some((text) => {
+      const words = text
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter(Boolean)
+      if (words.some((w) => rules.words.includes(w) || w.startsWith('password'))) return true
+      return rules.phrases.some((p) => new RegExp(p).test(words.join(' ')))
+    })
+  }
+
+  const HIDDEN = '[hidden: password box]'
+  let html = document.documentElement ? document.documentElement.outerHTML || '' : ''
+  for (const el of Array.prototype.filter.call(document.querySelectorAll('input,textarea'), isSecret)) {
+    const tag = el.outerHTML || ''
+    const blank = tag
+      .replace(/(\svalue=")[^"]*(")/i, (_m, open, close) => open + HIDDEN + close)
+      .replace(/>[\s\S]*<\/textarea>$/i, () => '>' + HIDDEN + '</textarea>')
+    if (tag && blank !== tag) html = html.split(tag).join(blank)
+    for (const v of [el.value, el.getAttribute('value')]) {
+      // A shorter one is hidden in its own tag alone: "on" is in every page.
+      if (typeof v !== 'string' || v.length < 4) continue
+      const escaped = v.replace(/&/g, '&amp;').replace(/\u00a0/g, '&nbsp;')
+      const forms = [v, escaped, escaped.replace(/"/g, '&quot;'), escaped.replace(/</g, '&lt;').replace(/>/g, '&gt;')]
+      forms.push(escaped.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'))
+      forms.push(JSON.stringify(v).slice(1, -1), encodeURIComponent(v))
+      for (const form of new Set(forms)) html = html.split(form).join(HIDDEN)
+    }
+  }
   const total = html.length
   const start = Math.max(0, Math.min(Number(cursor) || 0, total))
   const content = maxChars > 0 ? html.slice(start, start + maxChars) : html.slice(start)
@@ -107,7 +158,35 @@ export function pageReadHtml(payload) {
  * nothing in the v1 tool surface asks for one.
  */
 export function pageSnapshot(payload) {
-  const { limit = 300 } = payload || {}
+  const { limit = 300, rules = null } = payload || {}
+
+  // A password or one-time-code box, by the guard's own rules (SECRET_FIELD_RULES,
+  // passed in): "show password" turns the type into text, so the type alone is not enough.
+  const isSecret = (el) => {
+    const tag = String(el.tagName || '').toLowerCase()
+    if (tag !== 'input' && tag !== 'textarea') return false
+    const at = (n) => String((el.getAttribute && el.getAttribute(n)) || '')
+    const type = (at('type') || String(el.type || '')).toLowerCase()
+    if (type === 'password') return true
+    if (/^(submit|button|reset|image|checkbox|radio|range|color|file)$/.test(type)) return false
+    if (!rules) return false
+    if (at('autocomplete').toLowerCase().split(/\s+/).some((t) => rules.autocomplete.includes(t))) return true
+    const label = Array.prototype.map.call(el.labels || [], (l) => l.textContent || '')
+    for (const id of at('aria-labelledby').split(/\s+/).filter(Boolean)) {
+      const n = document.getElementById(id)
+      if (n) label.push(n.textContent || '')
+    }
+    label.push(at('aria-label'), at('placeholder'), at('title'))
+    return [at('name'), at('id'), label.join(' ')].some((text) => {
+      const words = text
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter(Boolean)
+      if (words.some((w) => rules.words.includes(w) || w.startsWith('password'))) return true
+      return rules.phrases.some((p) => new RegExp(p).test(words.join(' ')))
+    })
+  }
 
   const SEL = [
     'a[href]',
@@ -220,6 +299,7 @@ export function pageSnapshot(payload) {
     if (inner) return inner
 
     for (const attr of ['placeholder', 'title', 'alt', 'name', 'value']) {
+      if (attr === 'value' && isSecret(el)) continue // the attribute holds what the box holds
       const v = el.getAttribute(attr)
       if (v && v.trim()) return clean(v)
     }
@@ -290,7 +370,7 @@ export function pageSnapshot(payload) {
 
     const sel = selectorFor(el)
     const rect = el.getBoundingClientRect()
-    const masked = tag === 'input' && type === 'password'
+    const masked = isSecret(el)
 
     const item = {
       tag,
@@ -1358,6 +1438,75 @@ export function pageSetFiles(payload) {
     count: set.length,
     files: set.map((f) => ({ name: f.name, bytes: f.size })),
   }
+}
+
+/**
+ * What the page's password boxes hold right now, for ONE reader: ops.js, which
+ * takes these out of an evaluated expression's answer before it leaves the
+ * extension. Never returned to a caller. Shadow roots (closed ones too, in the
+ * extension's world) and same-origin frames are walked, since a script can
+ * reach into them; another site's frame it cannot.
+ */
+export function pageSecretValues(payload) {
+  const { rules = null } = payload || {}
+  // A password or one-time-code box, by the guard's own rules (SECRET_FIELD_RULES,
+  // passed in): "show password" turns the type into text, so the type alone is not enough.
+  const isSecret = (el) => {
+    const tag = String(el.tagName || '').toLowerCase()
+    if (tag !== 'input' && tag !== 'textarea') return false
+    const at = (n) => String((el.getAttribute && el.getAttribute(n)) || '')
+    const type = (at('type') || String(el.type || '')).toLowerCase()
+    if (type === 'password') return true
+    if (/^(submit|button|reset|image|checkbox|radio|range|color|file)$/.test(type)) return false
+    if (!rules) return false
+    if (at('autocomplete').toLowerCase().split(/\s+/).some((t) => rules.autocomplete.includes(t))) return true
+    const label = Array.prototype.map.call(el.labels || [], (l) => l.textContent || '')
+    for (const id of at('aria-labelledby').split(/\s+/).filter(Boolean)) {
+      const n = document.getElementById(id)
+      if (n) label.push(n.textContent || '')
+    }
+    label.push(at('aria-label'), at('placeholder'), at('title'))
+    return [at('name'), at('id'), label.join(' ')].some((text) => {
+      const words = text
+        .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter(Boolean)
+      if (words.some((w) => rules.words.includes(w) || w.startsWith('password'))) return true
+      return rules.phrases.some((p) => new RegExp(p).test(words.join(' ')))
+    })
+  }
+
+  const shadowOf = (node) => {
+    try {
+      const api = globalThis.chrome && globalThis.chrome.dom
+      if (api && typeof api.openOrClosedShadowRoot === 'function') return api.openOrClosedShadowRoot(node) || null
+    } catch (_e) {
+      /* not an element chrome.dom can read; the open root is all there is */
+    }
+    return node.shadowRoot || null
+  }
+  const values = new Set()
+  const walk = (root, depth) => {
+    if (!root || depth > 32) return
+    for (const el of root.querySelectorAll('*')) {
+      if (isSecret(el)) {
+        for (const v of [el.value, el.getAttribute('value')]) if (typeof v === 'string' && v) values.add(v)
+      }
+      walk(shadowOf(el), depth + 1)
+      if (/^(iframe|frame|object)$/i.test(String(el.tagName || ''))) {
+        let inner = null
+        try {
+          inner = el.contentDocument
+        } catch (_e) {
+          inner = null
+        }
+        walk(inner, depth + 1)
+      }
+    }
+  }
+  walk(document, 0)
+  return { ok: true, values: Array.from(values) }
 }
 
 /**

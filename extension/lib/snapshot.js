@@ -14,6 +14,7 @@
  */
 
 import { pageSnapshot } from './inject.js'
+import { SECRET_FIELD_RULES } from './protocol.js'
 
 const KEY_PREFIX = 'snap:'
 
@@ -37,7 +38,7 @@ export async function buildSnapshot(tabId, { limit = 300 } = {}) {
     target: { tabId },
     world: 'ISOLATED',
     func: pageSnapshot,
-    args: [{ limit }],
+    args: [{ limit, rules: SECRET_FIELD_RULES }],
   })
 
   const first = Array.isArray(frames) ? frames[0] : null

@@ -38,6 +38,7 @@ import {
   RICH_TEXT,
   richVerdict,
   sanitizeRichHtml,
+  SECRET_FIELD_RULES,
   secretFieldVerdict,
 } from './protocol.js'
 import { buildSnapshot, clearSnapshot, resolveRef, snapshotMeta } from './snapshot.js'
@@ -527,7 +528,7 @@ async function readPage(args) {
   }
 
   if (format === 'html') {
-    return assertPageOk(await runInPage(tabId, inject.pageReadHtml, { maxChars, cursor }), 'readPage html')
+    return assertPageOk(await runInPage(tabId, inject.pageReadHtml, { maxChars, cursor, rules: SECRET_FIELD_RULES }), 'readPage html')
   }
   if (format === 'text') {
     return assertPageOk(await runInPage(tabId, inject.pageReadText, { maxChars, cursor }), 'readPage text')
@@ -1374,7 +1375,10 @@ async function fill(args) {
       value,
       blurAfter: !!(args && args.blurAfter),
     })
-    return { ...assertPageOk(result, 'fill'), tier: 1, mode: 'set', ...secret }
+    const filled = { ...assertPageOk(result, 'fill'), tier: 1, mode: 'set', ...secret }
+    // The page function knows a password box by its type alone; the guard's
+    // verdict also knows one that is showing its text.
+    return 'receipt' in secret ? { ...filled, value: null, masked: true } : filled
   }
 
   if (mode !== 'type') throw new OpError(ERR.BAD_REQUEST, `Unknown mode "${mode}". Use "set", "type" or "${RICH_TEXT.MODE}".`)
@@ -2039,6 +2043,12 @@ function bytesToBase64(bytes) {
  *      reachable at all when tier 1 is refused.
  *
  * Arming is the broker's gate, not this module's.
+ *
+ * What a password box holds is taken out of the answer, and out of an error's
+ * words, on both paths. The boxes are read before the expression runs (it may
+ * empty one) and after it (it may fill one). An expression that rebuilds the
+ * value in another form (reversed, split into letters) is not caught: this
+ * closes the read nobody meant, and arming stays the gate for the rest.
  */
 async function evalJs(args) {
   const expression = args ? args.expression : null
@@ -2050,11 +2060,18 @@ async function evalJs(args) {
   assertNotRestricted(tab)
   const world = String((args && args.world) || 'MAIN').toUpperCase() === 'ISOLATED' ? 'ISOLATED' : 'MAIN'
 
+  const secrets = new Set(await passwordBoxValues(tabId))
+  const hide = async (answer) => {
+    // The expression may have navigated or closed the tab: then what was read before it stands.
+    for (const v of await passwordBoxValues(tabId).catch(() => [])) secrets.add(v)
+    return hideSecrets(answer, secrets)
+  }
+
   let pageThrew = null
   let mainWorldFailure = null
   try {
     const r = await runInPage(tabId, inject.pageEval, { source: expression }, { world })
-    if (r && r.ok) return { ok: true, value: r.value, type: r.type, via: 'scripting', world, tier: 1 }
+    if (r && r.ok) return { ok: true, value: await hide(r.value), type: r.type, via: 'scripting', world, tier: 1 }
     if (r && r.reason === 'threw') pageThrew = r.error
     else mainWorldFailure = (r && r.error) || 'the page CSP blocked eval in the MAIN world'
   } catch (err) {
@@ -2066,7 +2083,7 @@ async function evalJs(args) {
 
   // The expression ran and threw. That is the caller's result, not a reason to
   // escalate: running it again through CDP would throw exactly the same way.
-  if (pageThrew) throw new OpError(ERR.EXT_ERROR, `Expression threw: ${pageThrew}`)
+  if (pageThrew) throw new OpError(ERR.EXT_ERROR, `Expression threw: ${await hide(pageThrew)}`)
 
   if (!debuggerAvailable()) {
     throw unsupported(`Evaluation in the MAIN world failed (${mainWorldFailure}).`)
@@ -2082,7 +2099,7 @@ async function evalJs(args) {
     if (r && r.exceptionDetails) {
       const text = r.exceptionDetails.text || ''
       const desc = (r.exceptionDetails.exception && r.exceptionDetails.exception.description) || ''
-      throw new OpError(ERR.EXT_ERROR, `Expression threw: ${text} ${desc}`.trim())
+      throw new OpError(ERR.EXT_ERROR, `Expression threw: ${await hide(`${text} ${desc}`)}`.trim())
     }
     if (r && r.result && r.result.value === undefined && r.result.type === 'object') {
       // Not serializable by value; take the description rather than nothing.
@@ -2092,7 +2109,57 @@ async function evalJs(args) {
     return { value: r && r.result ? (r.result.value ?? null) : null, type: r && r.result ? r.result.type : 'undefined', serialized: true }
   })
 
-  return { ok: true, ...result, via: 'cdp', world: 'MAIN', tier: 2, cspFallback: true }
+  return { ok: true, ...result, value: await hide(result.value), via: 'cdp', world: 'MAIN', tier: 2, cspFallback: true }
+}
+
+/** What the page's password boxes hold, read in the extension's world and never handed to a caller. */
+async function passwordBoxValues(tabId) {
+  const got = await runInPage(tabId, inject.pageSecretValues, { rules: SECRET_FIELD_RULES })
+  return assertPageOk(got, 'password box check').values || []
+}
+
+const HIDDEN = '[hidden: password box]'
+
+/**
+ * An answer with every spelling of the given values taken out: a value that IS
+ * one of them whatever its length, and one of four characters or more wherever
+ * it stands inside a longer text (a shorter one is in every page).
+ */
+function hideSecrets(answer, secrets) {
+  if (!secrets.size) return answer
+  const inside = new Set()
+  for (const v of secrets) {
+    if (v.length < 4) continue
+    const html = v.replace(/&/g, '&amp;')
+    for (const form of [v, html, html.replace(/"/g, '&quot;'), html.replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+      html.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'), JSON.stringify(v).slice(1, -1)]) inside.add(form)
+    try {
+      inside.add(encodeURIComponent(v))
+    } catch (_e) {
+      /* a lone surrogate has no encoded form */
+    }
+  }
+  // The longest first, so one box's value inside another's leaves no tail behind.
+  const forms = [...inside].sort((a, b) => b.length - a.length)
+  const CUT = '...[truncated]' // pageEval's own mark on a text it cut short, which can end inside a value
+  const half = (s) => {
+    if (!s.endsWith(CUT)) return s
+    const body = s.slice(0, -CUT.length)
+    for (const form of forms) {
+      for (let n = form.length - 1; n > 0; n -= 1) {
+        if (body.endsWith(form.slice(0, n))) return body.slice(0, -n) + HIDDEN + CUT
+      }
+    }
+    return s
+  }
+  const clean = (v) => {
+    if (typeof v === 'number') return secrets.has(String(v)) ? HIDDEN : v
+    if (typeof v === 'string') return secrets.has(v) ? HIDDEN : half(forms.reduce((s, form) => s.split(form).join(HIDDEN), v))
+    if (Array.isArray(v)) return v.map(clean)
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [clean(k), clean(x)]))
+    return v
+  }
+  return clean(answer)
 }
 
 /**
