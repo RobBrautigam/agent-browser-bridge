@@ -20,6 +20,7 @@ import assert from 'node:assert/strict'
 
 import * as shared from '../shared/protocol.mjs'
 import * as mirror from '../extension/lib/protocol.js'
+import { secretHider, UNREAD } from '../extension/lib/secret-text.js'
 
 const PAGE = 'https://site.example/login'
 const SECRET = 'hunter2&"Zebra"'
@@ -408,4 +409,76 @@ test('a long value and a large page are read whole and in good time', async () =
     assert.ok(!content.includes('end9Q'))
     assert.ok(Date.now() - started < 5000, `${Date.now() - started} ms`)
   })
+})
+
+test('a long note in a box named like a PIN is read at once, in both reads', async () => {
+  const note = `${Array.from({ length: 31 }, () => 'word').join(' ')}.`
+  const area = new FakeElement('textarea', { id: 'pin-draft-description' }, { value: note, text: note })
+  await withPage([area], async (ops) => {
+    const started = Date.now()
+    await html(ops)
+    await evalIn(ops, '"nothing"')
+    assert.ok(Date.now() - started < 2000, `${Date.now() - started} ms`)
+  })
+})
+
+test('a shown box named by another element\'s words (aria-labelledby) is a password box, an ordinary word in it too', async () => {
+  const label = new FakeElement('span', { id: 'pw-label' }, { text: 'Password' })
+  await inPage([label, typed({ type: 'text', id: 'x1', 'aria-labelledby': 'pw-label' }, 'swordfish')], '<p>it is swordfish</p>', async (ops) => {
+    assert.ok(!(await html(ops)).content.includes('swordfish'))
+    assert.ok(!(await evalIn(ops, '"it is swordfish"')).includes('swordfish'))
+  })
+})
+
+// How a page writes one text inside another: each layer over the one before.
+const WRITINGS = {
+  json: (s) => JSON.stringify(s).slice(1, -1),
+  script: (s) => JSON.stringify(s).slice(1, -1).replace(/\//g, '\\/').replace(/[^ -~]|[<>&]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`),
+  html: (s) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\u00a0/g, '&nbsp;'),
+  numbers: (s) => s.replace(/[&"'<>]/g, (c) => `&#${c.charCodeAt(0)};`),
+  address: (s) => encodeURIComponent(s),
+  lower: (s) => encodeURIComponent(s).replace(/%../g, (c) => c.toLowerCase()),
+  form: (s) => new URLSearchParams([['', s]]).toString().slice(1),
+}
+
+test('a value is hidden under every pile of up to four writings, and the text round it stays', () => {
+  const names = Object.keys(WRITINGS)
+  let piles = [[]]
+  const all = [[]]
+  for (let deep = 0; deep < 4; deep += 1) {
+    piles = piles.flatMap((pile) => names.map((name) => [...pile, name]))
+    all.push(...piles)
+  }
+  const values = ['zebra"lion9Q', 'a\\b"c/d\'e&f', 'p\u00e4 \u20ac<\ud83d\ude00>9%2F', '\\"\\"x\\\\']
+  for (const value of values) {
+    const hide = secretHider([value])
+    for (const pile of all) {
+      const text = pile.reduce((s, name) => WRITINGS[name](s), value)
+      assert.equal(hide(`start ${text} end`), 'start [hidden: password box] end', `${pile.join(' then ')}: ${text}`)
+    }
+  }
+})
+
+test('a text of many readings, or a page built to be slow, is answered in good time and never with the value', () => {
+  const quotes = '\\"'.repeat(12)
+  for (const [value, text] of [
+    [quotes, `${'\\\\\\\\"'.repeat(12)}x`],
+    [`${quotes}z`, `${'\\\\\\\\"'.repeat(400)}x`],
+    ['\\'.repeat(3000), '\\'.repeat(200000)],
+    [`${'a'.repeat(5000)}b`, 'a'.repeat(500000)],
+    ['%25'.repeat(40) + 'x', '%25'.repeat(100000)],
+  ]) {
+    const started = Date.now()
+    const got = secretHider([value])(text)
+    assert.ok(Date.now() - started < 5000, `${value.slice(0, 20)}: ${Date.now() - started} ms`)
+    assert.ok(!got.includes(value))
+  }
+  assert.equal(secretHider([`${'a'.repeat(5000)}b`])(`${'a'.repeat(500000)}b`), UNREAD, 'nothing of it, when it cannot be read whole')
+})
+
+test('two values that overlap leave neither\'s head nor tail, cut or whole', () => {
+  const hide = secretHider(['foobar', 'barbaz', 'xxfoobaryy'])
+  assert.equal(hide('a foobarbaz b'), 'a [hidden: password box] b')
+  assert.equal(hide('a foobarb...[truncated]'), 'a [hidden: password box]...[truncated]')
+  assert.equal(hide('a xxfoobary...[truncated]'), 'a [hidden: password box]...[truncated]')
 })

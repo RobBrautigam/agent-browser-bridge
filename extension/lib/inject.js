@@ -1474,8 +1474,10 @@ export function pageSecretValues(payload) {
   const wordOnly = (el, v) => {
     const at = (n) => String((el.getAttribute && el.getAttribute(n)) || '')
     if (at('type').toLowerCase() === 'password' || /password|one-time-code/i.test(at('autocomplete'))) return false
-    const names = [at('name'), at('id'), at('aria-label'), at('placeholder'), at('title'), ...Array.prototype.map.call(el.labels || [], (l) => l.textContent || '')]
-    return !/pass|pwd|code/i.test(names.join(' ')) && /^[A-Z]?[a-z]+(?: [A-Za-z]?[a-z]+)*$/.test(v)
+    const labelled = at('aria-labelledby').split(/\s+/).filter(Boolean).map((id) => document.getElementById(id))
+    const words = [...Array.from(el.labels || []), ...labelled].map((n) => (n && n.textContent) || '')
+    const names = [at('name'), at('id'), at('aria-label'), at('placeholder'), at('title'), ...words]
+    return !/pass|pwd|code/i.test(names.join(' ')) && /^[A-Z]?[a-z]+(?: [A-Za-z][a-z]*)*$/.test(v)
   }
   const values = new Set()
   const own = new Set()

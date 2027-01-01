@@ -2,11 +2,16 @@
  * What a password box holds, taken out of a text in every spelling a page or a
  * script gives it.
  *
- * One value has many spellings: as it stands, in HTML, in JSON (a slash as
- * `\/`, an accented letter as `\u00e4`), in JSON inside an attribute
- * (`\&quot;`), in an address (`%2F` or `%2f`, a space as `+`). Listing whole
- * spellings always misses a mix, so each CHARACTER of a value carries its own,
- * and a value matches a text that spells its characters one after another.
+ * HTML, JSON and an address each write some characters as a short sequence of
+ * others (`&quot;`, `\"`, `\u00e4`, `%2F`), and one may be written inside the
+ * next (`\&quot;`, `%5C%22`, `\\\"`). Listing whole spellings always misses a
+ * mix. So the text is read the other way: at each place, which characters can
+ * stand there once up to LAYERS of those writings are undone. A value is found
+ * where its characters can be read one after another.
+ *
+ * All the ways to read a place are followed together, never one and then back
+ * for the next, so a crafted page cannot make the time explode; and the work is
+ * counted, so what is left cannot stall the service worker either.
  *
  * Runs in the service worker, so it is written once for the HTML read and the
  * evaluated answer. It never logs and never throws on a value it cannot encode.
@@ -14,91 +19,240 @@
 
 export const HIDDEN = '[hidden: password box]'
 
+/** In place of a text built to be slow to read: none of it, never the value. */
+export const UNREAD = `${HIDDEN} This text could not be checked in time, so none of it is given.`
+
 /** pageEval's own mark on a text it cut short, which can end inside a value. */
 export const CUT = '...[truncated]'
 
 /** Under this many characters a value is hidden only where it is the whole answer, its own tag, or in quotes. */
 const INSIDE_FROM = 4
-/** Characters to one pattern: a long value is matched piece after piece, never as one huge pattern. */
-const PIECE = 120
+/** How many writings inside one another are undone: JSON in JSON in JSON in an attribute is four. */
+const LAYERS = 4
+/** Steps allowed for one answer: a fixed part, and so many for each character. An ordinary page takes under one each. */
+const STEPS = 10_000_000
+const STEPS_A_CHARACTER = 20
 
-const NAMED = { '&': 'amp', '<': 'lt', '>': 'gt', '"': 'quot', "'": 'apos', '\u00a0': 'nbsp' }
-const SHORT = { '\n': 'n', '\r': 'r', '\t': 't', '\b': 'b', '\f': 'f' }
-/** The start of a spelling that a cut left unfinished. */
-const UNFINISHED = String.raw`(?:(?:\\{1,4}u?[0-9a-fA-F]{0,4}){1,2}|(?:%[0-9a-fA-F]{0,2}){1,4}|&[#a-zA-Z0-9]{0,8})?`
+const NAMED = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' }
+const SHORT = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' }
+/** JSON and scripts put a backslash before these and mean the character itself. */
+const ESCAPED = new Set(['"', "'", '/', '`', '\\'])
+/** The characters a writing begins with; any other stands for itself alone. */
+const OPENS = new Set(['\\', '%', '&', '+'])
 
-const plain = (s) => s.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&')
-const hex = (n, width) => n.toString(16).padStart(width, '0').replace(/[a-f]/g, (c) => `[${c}${c.toUpperCase()}]`)
-const percent = (bytes) => Array.from(bytes, (b) => `%(?:25)?${hex(b, 2)}`).join('')
+const isHex = (c) => c.length === 1 && /[0-9a-fA-F]/.test(c)
+const isDigit = (c) => c >= '0' && c <= '9' && c.length === 1
 
-/** A pattern for one character in any of its spellings, the longer ones first. */
-function spellings(ch) {
-  const code = ch.codePointAt(0)
-  const forms = [Array.from({ length: ch.length }, (_, i) => `\\\\{1,4}u${hex(ch.charCodeAt(i), 4)}`).join('')]
-  const entities = [`&(?:amp;)?#(?:0*${code}|[xX]0*${hex(code, 1)});`]
-  if (NAMED[ch]) entities.push(`&(?:amp;)?${NAMED[ch]};`)
-  forms.push(percent(new TextEncoder().encode(ch)))
-  if (code > 127 && code < 256) forms.push(percent([code]))
-  if (ch === ' ') forms.push('\\+')
-  if (SHORT[ch]) forms.push(`\\\\{1,4}${SHORT[ch]}`)
-  const whole = [...entities, plain(ch)]
-  // JSON and scripts put a backslash before these.
-  if ('"\'/`'.includes(ch)) return `(?:${forms.join('|')}|\\\\{0,4}(?:${whole.join('|')}))`
-  return `(?:${forms.join('|')}|${whole.join('|')})`
-}
+class TooMuch extends Error {}
 
-/** One pattern a character; a run of backslashes is one, because JSON doubles each. */
-function charactersOf(value) {
-  const out = []
-  for (const part of value.match(/\\+|[^\\]+/g) || []) {
-    if (part[0] !== '\\') {
-      for (const ch of part) out.push(spellings(ch))
-      continue
+/**
+ * The readings of one text. `at(p)` gives every `[characters, end]` the text
+ * can mean at `p`, and `open`: a writing that begins there runs off the end.
+ */
+function readerOf(text, spend) {
+  const known = new Map()
+
+  /** Every end of `literal` read from `p`; `open` when the text ends first. */
+  const follow = (p, literal, layers) => {
+    let ends = [p]
+    let open = false
+    for (const c of literal) {
+      const next = new Set()
+      for (const e of ends) {
+        const r = read(e, layers)
+        open ||= r.open
+        for (const [got, end] of r.list) if (got === c) next.add(end)
+      }
+      if (!next.size) return { ends: [], open }
+      ends = [...next]
     }
-    const n = part.length
-    const one = [`\\\\{1,4}u005[cC]`, `%(?:25)?5[cC]`, `&(?:amp;)?#(?:0*92|[xX]0*5[cC]);`]
-    out.push(`(?:${one.map((form) => `(?:${form}){${n}}`).join('|')}|\\\\{${n},${4 * n}})`)
+    return { ends, open }
   }
-  return out
+
+  /** Every `[digits, end]` of `width` hex digits read from `p`. */
+  const hexFrom = (p, width, layers) => {
+    const plain = text.slice(p, p + width)
+    if (plain.length === width && /^[0-9a-fA-F]+$/.test(plain)) return { list: [[plain, p + width]], open: false }
+    let states = [['', p]]
+    let open = false
+    for (let i = 0; i < width; i += 1) {
+      const next = []
+      for (const [digits, e] of states) {
+        const r = read(e, layers)
+        open ||= r.open
+        for (const [got, end] of r.list) if (isHex(got)) next.push([digits + got, end])
+      }
+      states = next
+    }
+    return { list: states, open }
+  }
+
+  /** `&quot;`, `&#34;` and `&#x22;`, from just after the `&`. */
+  const entityFrom = (p, layers, add) => {
+    let q = p
+    while (q < text.length && q - p < 12 && /[#a-zA-Z0-9]/.test(text[q])) q += 1
+    // Nothing but letters and digits up to here: one reading, and most often none.
+    if (q < text.length && !OPENS.has(text[q])) {
+      const name = text.slice(p, q)
+      const number = /^#(?:(\d+)|[xX]([0-9a-fA-F]+))$/.exec(name)
+      const code = number ? (number[1] ? Number(number[1]) : parseInt(number[2], 16)) : -1
+      if (text[q] !== ';') return false
+      if (Object.hasOwn(NAMED, name)) add(NAMED[name], q + 1)
+      else if (code >= 0 && code <= 0x10ffff) add(String.fromCodePoint(code), q + 1)
+      return false
+    }
+    let open = false
+    for (const [name, c] of Object.entries(NAMED)) {
+      const got = follow(p, `${name};`, layers)
+      open ||= got.open
+      for (const end of got.ends) add(c, end)
+    }
+    const numbers = follow(p, '#', layers)
+    open ||= numbers.open
+    let states = numbers.ends.map((e) => ['', e])
+    for (let i = 0; i < 12 && states.length; i += 1) {
+      const next = []
+      for (const [digits, e] of states) {
+        const r = read(e, layers)
+        open ||= r.open
+        for (const [got, end] of r.list) {
+          if (got === ';' && /^(?:\d+|[xX][0-9a-fA-F]+)$/.test(digits)) {
+            const code = /^[xX]/.test(digits) ? parseInt(digits.slice(1), 16) : Number(digits)
+            if (code <= 0x10ffff) add(String.fromCodePoint(code), end)
+          } else if (isDigit(got) || (/^[xX]/.test(digits) && isHex(got)) || (!digits && /^[xX]$/.test(got))) next.push([digits + got, end])
+        }
+      }
+      states = next
+    }
+    return open
+  }
+
+  /** The bytes of an address from just after the `%`: one alone (Latin-1), or the UTF-8 bytes of one character. */
+  const bytesFrom = (p, layers, add) => {
+    const first = hexFrom(p, 2, layers)
+    let open = first.open
+    for (const [digits, end] of first.list) {
+      const lead = parseInt(digits, 16)
+      add(String.fromCharCode(lead), end)
+      const more = lead >= 0xf0 && lead < 0xf5 ? 3 : lead >= 0xe0 && lead < 0xf0 ? 2 : lead >= 0xc2 && lead < 0xe0 ? 1 : 0
+      let states = [[lead & (0x3f >> more), end]]
+      for (let i = 0; i < more; i += 1) {
+        const next = []
+        for (const [code, e] of states) {
+          const sign = follow(e, '%', layers)
+          open ||= sign.open
+          for (const s of sign.ends) {
+            const byte = hexFrom(s, 2, layers)
+            open ||= byte.open
+            for (const [d, stop] of byte.list) {
+              const b = parseInt(d, 16)
+              if (b >= 0x80 && b < 0xc0) next.push([(code << 6) | (b & 0x3f), stop])
+            }
+          }
+        }
+        states = next
+      }
+      if (more) for (const [code, stop] of states) if (code <= 0x10ffff) add(String.fromCodePoint(code), stop)
+    }
+    return open
+  }
+
+  function read(p, layers) {
+    if (p >= text.length) return { list: [], open: true }
+    const raw = text[p]
+    if (!layers || !OPENS.has(raw)) return { list: [[raw, p + 1]], open: false }
+    const key = p * (LAYERS + 1) + layers
+    const before = known.get(key)
+    if (before) return before
+    const list = [[raw, p + 1]]
+    const keyOf = (c, end) => end * 0x110000 + c.codePointAt(0)
+    const seen = new Set([keyOf(raw, p + 1)])
+    let tried = 0
+    const add = (c, end) => {
+      tried += 1
+      const one = keyOf(c, end)
+      if (seen.has(one)) return
+      seen.add(one)
+      list.push([c, end])
+    }
+    const inner = read(p, layers - 1)
+    let open = inner.open
+    for (const [c, end] of inner.list) {
+      add(c, end)
+      if (c === '+') add(' ', end)
+      else if (c === '&') open = entityFrom(end, layers - 1, add) || open
+      else if (c === '%') open = bytesFrom(end, layers - 1, add) || open
+      else if (c === '\\') {
+        const after = read(end, layers - 1)
+        open ||= after.open
+        for (const [d, stop] of after.list) {
+          if (ESCAPED.has(d)) add(d, stop)
+          else if (SHORT[d]) add(SHORT[d], stop)
+          else if (d === 'u' || d === 'x') {
+            const code = hexFrom(stop, d === 'u' ? 4 : 2, layers - 1)
+            open ||= code.open
+            for (const [digits, last] of code.list) add(String.fromCharCode(parseInt(digits, 16)), last)
+          }
+        }
+      }
+    }
+    spend(10 + 6 * tried)
+    const found = { list, open }
+    if (known.size > 200_000) known.clear()
+    known.set(key, found)
+    return found
+  }
+
+  return (p) => read(p, LAYERS)
 }
 
-/** The parts of one value: each a pattern for all of it, and one for its start where a text was cut. */
-function partsOf(value) {
-  const characters = charactersOf(value)
-  const parts = []
-  for (let i = 0; i < characters.length; i += PIECE) {
-    const piece = characters.slice(i, i + PIECE)
-    parts.push({
-      whole: new RegExp(piece.join(''), 'y'),
-      start: new RegExp(`${piece.join('(?:')}${')?'.repeat(piece.length - 1)}${UNFINISHED}$`, 'y'),
-    })
+/**
+ * The furthest place where `value`, read from `at`, ends (-1: it does not), and
+ * whether the text ends inside it. `been` holds the places other starts of this
+ * value came through, which are not followed again: what comes of them is
+ * inside what the earlier start found.
+ */
+function endOf(text, value, at, read, spend, been) {
+  const n = value.length
+  let i = 0
+  let p = at
+  // Nearly every start fails within a character or two: no sets until a place has two readings.
+  while (i < n && p < text.length && !OPENS.has(text[p])) {
+    if (text[p] !== value[i]) return { end: -1, cut: false }
+    i += 1
+    p += 1
+    spend(1)
   }
-  return { parts, length: characters.length, lead: characters.slice(0, 3).join('') }
-}
-
-/** Where this value ends when one of its spellings begins at `at`, else -1. */
-function endOf(text, at, { parts }) {
-  let end = at
-  for (const { whole } of parts) {
-    whole.lastIndex = end
-    if (!whole.test(text)) return -1
-    end = whole.lastIndex
+  if (i === n) return { end: p, cut: false }
+  let cut = false
+  let now = new Set([p])
+  let next = new Set()
+  // A character past U+FFFF is two in a string, and one writing can give both at once.
+  let later = new Set()
+  for (; i < n && (now.size || next.size); i += 1) {
+    for (const e of now) {
+      if (e < text.length && !OPENS.has(text[e])) {
+        spend(1)
+        if (text[e] === value[i]) next.add(e + 1)
+        continue
+      }
+      spend(8)
+      const place = i * (text.length + 1) + e
+      if (been.has(place)) continue
+      been.add(place)
+      const r = read(e)
+      spend(6 * r.list.length)
+      // The start must be there whole: a text that ends in `%` begins no value.
+      if (r.open && i > 0) cut = true
+      for (const [c, end] of r.list) {
+        if (c.length === 1 ? c === value[i] : value.startsWith(c, i)) (c.length === 1 ? next : later).add(end)
+      }
+    }
+    now = next
+    next = later
+    later = new Set()
   }
-  return end
-}
-
-/** True when the text, cut at its end, stops inside a spelling that begins at `at`. */
-function stopsInside(text, at, { parts }) {
-  let end = at
-  for (const { whole, start } of parts) {
-    start.lastIndex = end
-    if (start.test(text)) return true
-    whole.lastIndex = end
-    if (!whole.test(text)) return false
-    end = whole.lastIndex
-    if (end >= text.length) return true
-  }
-  return false
+  return { end: i === n && now.size ? Math.max(...now) : -1, cut }
 }
 
 /**
@@ -110,43 +264,86 @@ function stopsInside(text, at, { parts }) {
  *   `type="password"` is no value
  */
 export function secretHider(values, { html = false } = {}) {
-  const held = [...new Set(values)]
-  // The longest first, so one box's value inside another's leaves no tail behind.
-  const inside = held.filter((v) => v.length >= INSIDE_FROM).sort((a, b) => b.length - a.length).map(partsOf)
-  const lead = inside.length ? new RegExp(inside.map((v) => v.lead).join('|'), 'g') : null
-  const three = held.filter((v) => v.length === 3).map((v) => [...v].map(spellings).join('')).join('|')
-  const quoted = three ? new RegExp(`(${html ? '(?<!=)' : ''}\\\\{0,4}"|&quot;)(?:${three})(?=\\\\{0,4}"|&quot;)`, 'g') : null
-  const reach = 14 * Math.max(0, ...inside.map((v) => v.length))
+  const held = new Set(values)
+  // An address cannot carry half a surrogate pair: it carries U+FFFD in its place.
+  for (const v of [...held]) held.add(v.replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '\ufffd'))
+  const inside = [...held].filter((v) => v.length >= INSIDE_FROM)
+  const three = [...held].filter((v) => v.length === 3)
+  if (!inside.length && !three.length) return (text) => text
 
-  const whole = (text) => {
-    if (!lead) return text
+  const byFirst = new Map()
+  for (const v of inside) byFirst.set(v[0], [...(byFirst.get(v[0]) || []), v])
+  const firsts = new Set([...OPENS, ...byFirst.keys(), ...(three.length ? ['"'] : [])])
+  const starts = new RegExp(`[${[...firsts].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`).join('')}]`, 'g')
+
+  // One allowance for every text of an answer, so many small ones cannot stall it either.
+  let left = STEPS
+  const spend = (n) => {
+    left -= n
+    if (left < 0) throw new TooMuch()
+  }
+
+  /** The stretches of a text that hold a value, in order, none touching the next one's inside. */
+  const stretches = (text, cutAtEnd) => {
+    left = Math.max(0, left) + STEPS_A_CHARACTER * text.length
+    const read = readerOf(text, spend)
+    const been = new Map(inside.map((v) => [v, new Set()]))
+    const found = []
+    const take = (from, to) => {
+      const last = found[found.length - 1]
+      // Two values that overlap are one stretch, so neither leaves its head or its tail.
+      if (last && from < last[1]) {
+        last[0] = Math.min(last[0], from)
+        last[1] = Math.max(last[1], to)
+      } else found.push([from, to])
+    }
+    const marked = (from, to) => {
+      const near = Math.max(0, from - HIDDEN.length)
+      const k = text.slice(near, to + HIDDEN.length).indexOf(HIDDEN)
+      return k >= 0 && near + k <= from && near + k + HIDDEN.length >= to
+    }
+    starts.lastIndex = 0
+    for (let m = starts.exec(text); m; m = starts.exec(text)) {
+      const at = m.index
+      const readings = OPENS.has(m[0]) ? read(at).list : [[m[0], at + 1]]
+      const ownType = html && text[at - 1] === '"' && /\stype="$/i.test(text.slice(Math.max(0, at - 7), at))
+      let to = -1
+      for (const c of new Set(readings.map(([c]) => c[0]))) {
+        for (const v of ownType ? [] : byFirst.get(c) || []) {
+          const { end, cut } = endOf(text, v, at, read, spend, been.get(v))
+          to = Math.max(to, end, cutAtEnd && cut ? text.length : -1)
+        }
+      }
+      if (to > at && !marked(at, to)) take(at, to)
+      if (!three.length || (html && m[0] === '"' && text[at - 1] === '=')) continue
+      for (const [c, open] of readings) {
+        if (c !== '"') continue
+        for (const v of three) {
+          const { end } = endOf(text, v, open, read, spend, new Set())
+          if (end > open && read(end).list.some(([d]) => d === '"')) take(open, end)
+        }
+      }
+    }
+    return found
+  }
+
+  return (text) => {
+    const cutAtEnd = text.endsWith(CUT)
+    const body = cutAtEnd ? text.slice(0, -CUT.length) : text
+    let found
+    try {
+      found = stretches(body, cutAtEnd)
+    } catch (err) {
+      if (!(err instanceof TooMuch)) throw err
+      return UNREAD
+    }
     let out = ''
     let from = 0
-    lead.lastIndex = 0
-    for (let m = lead.exec(text); m; m = lead.exec(text)) {
-      const at = m.index
-      const ownType = html && /\stype="$/i.test(text.slice(Math.max(0, at - 7), at))
-      const end = ownType ? -1 : inside.reduce((got, v) => (got > 0 ? got : endOf(text, at, v)), -1)
-      if (end > at) {
-        out += text.slice(from, at) + HIDDEN
-        from = end
-      }
-      lead.lastIndex = end > at ? end : at + 1
+    for (const [at, to] of found) {
+      out += body.slice(from, at) + HIDDEN
+      from = to
     }
-    return out + text.slice(from)
-  }
-  const cutShort = (text) => {
-    if (!inside.length || !text.endsWith(CUT)) return text
-    const body = text.slice(0, -CUT.length)
-    // The earliest start that runs to the cut is the longest, over every value.
-    for (let at = Math.max(0, body.length - reach); at < body.length; at += 1) {
-      if (inside.some((v) => stopsInside(body, at, v))) return body.slice(0, at) + HIDDEN + CUT
-    }
-    return text
-  }
-  return (text) => {
-    const done = cutShort(whole(text))
-    return quoted ? done.replace(quoted, (_all, open) => open + HIDDEN) : done
+    return out + body.slice(from) + (cutAtEnd ? CUT : '')
   }
 }
 

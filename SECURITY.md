@@ -215,7 +215,9 @@ therefore refused with `E_SECRET_FIELD` unless the agent session carries a
 - **Reading one.** What such a field holds is never returned: a snapshot marks
   it and gives no value, HTML comes back with `[hidden: password box]` in its
   place, and so does an evaluated expression's answer or error, in any mix of
-  the spellings HTML, JSON and an address give a character. The limits: a
+  the spellings HTML, JSON and an address give a character, up to four inside
+  one another (JSON in JSON in an attribute is three). Where a text is built so
+  that this cannot be checked in bounded time, none of it is given. The limits: a
   value under four characters inside a longer text is hidden only where it is
   three characters in double quotes (in HTML, not an attribute of another
   element, such as `width="739"`). An ordinary word in a box that only a name

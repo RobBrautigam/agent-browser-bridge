@@ -23,9 +23,11 @@ replaces the one-time steps in the earlier entries.
   with format `html` hides the value in the box's tag and anywhere else in the
   page. `browser_eval_js` hides it in the answer and in an error's words, on
   both of its paths. `browser_fill` no longer repeats it for a box showing its
-  text. One matcher (`extension/lib/secret-text.js`) knows each character in
-  every spelling HTML, JSON and an address give it, so a mix of them is hidden
-  too, and an answer cut short inside a value keeps no part of it.
+  text. One matcher (`extension/lib/secret-text.js`) undoes up to four of the
+  writings HTML, JSON and an address put on a character, one inside another, so
+  a mix of them is hidden too, and an answer cut short inside a value keeps no
+  part of it. Its work is counted: a text built to be slow to check comes back
+  as one line that says so, with nothing of the text in it.
 
 ### Upgrading
 
