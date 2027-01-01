@@ -77,14 +77,13 @@ export function pageReadText(payload) {
 }
 
 /**
- * Serialized DOM, sliced by the same character cursor as pageReadText.
- *
- * What is in a password box is taken out before the slice: the `value`
- * attribute of the box's own tag (a framework keeps it in step with what was
- * typed or filled), and the same characters anywhere else in the page.
+ * Serialized DOM, whole, with the `value` of each password box's own tag taken
+ * out (a framework keeps it in step with what was typed or filled). The same
+ * characters anywhere else in the page are taken out by the caller
+ * (`lib/secret-text.js`), which then slices it by the cursor pageReadText uses.
  */
 export function pageReadHtml(payload) {
-  const { maxChars = 0, cursor = 0, rules = null } = payload || {}
+  const { rules = null } = payload || {}
   // A password or one-time-code box, by the guard's own rules (SECRET_FIELD_RULES,
   // passed in): "show password" turns the type into text, so the type alone is not enough.
   const isSecret = (el) => {
@@ -117,46 +116,14 @@ export function pageReadHtml(payload) {
 
   const HIDDEN = '[hidden: password box]'
   let html = document.documentElement ? document.documentElement.outerHTML || '' : ''
-  const spelled = new Set()
   for (const el of Array.prototype.filter.call(document.querySelectorAll('input,textarea'), isSecret)) {
     const tag = el.outerHTML || ''
     const blank = tag
       .replace(/(\svalue=")[^"]*(")/i, (_m, open, close) => open + HIDDEN + close)
       .replace(/>[\s\S]*<\/textarea>$/i, () => '>' + HIDDEN + '</textarea>')
     if (tag && blank !== tag) html = html.split(tag).join(blank)
-    for (const v of [el.value, el.getAttribute('value')]) {
-      // A shorter one is hidden in its own tag alone: "on" is in every page.
-      if (typeof v !== 'string' || v.length < 4) continue
-      const escaped = v.replace(/&/g, '&amp;').replace(/\u00a0/g, '&nbsp;')
-      const forms = [v, escaped, escaped.replace(/"/g, '&quot;'), escaped.replace(/</g, '&lt;').replace(/>/g, '&gt;')]
-      forms.push(escaped.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'))
-      const json = JSON.stringify(v).slice(1, -1)
-      const hex = (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')
-      forms.push(json, json.replace(/[<>&']/g, hex), json.replace(/[<>&']/g, (c) => '\\u' + hex(c).slice(2).toUpperCase()))
-      try {
-        forms.push(encodeURIComponent(v), new URLSearchParams([['', v]]).toString().slice(1))
-      } catch (_e) {
-        /* a lone surrogate has no encoded form */
-      }
-      for (const form of forms) spelled.add(form)
-    }
   }
-  // The longest first over every box, so one box's value inside another's leaves no tail behind.
-  for (const form of [...spelled].sort((a, b) => b.length - a.length)) html = html.split(form).join(HIDDEN)
-  const total = html.length
-  const start = Math.max(0, Math.min(Number(cursor) || 0, total))
-  const content = maxChars > 0 ? html.slice(start, start + maxChars) : html.slice(start)
-  const end = start + content.length
-  return {
-    ok: true,
-    format: 'html',
-    total,
-    start,
-    content,
-    next: end < total ? end : null,
-    url: location.href,
-    title: document.title,
-  }
+  return { ok: true, html, url: location.href, title: document.title }
 }
 
 /**
@@ -1502,12 +1469,21 @@ export function pageSecretValues(payload) {
     }
     return node.shadowRoot || null
   }
+  // A plain word in a box that only a name such as "pin" or "otp" makes one (`pin-draft-title`): hidden as
+  // itself, and not wherever that word stands in the page. A code has a digit, or is no ordinary word.
+  const wordOnly = (el, v) => {
+    const at = (n) => String((el.getAttribute && el.getAttribute(n)) || '')
+    if (at('type').toLowerCase() === 'password' || /password|one-time-code/i.test(at('autocomplete'))) return false
+    const names = [at('name'), at('id'), at('aria-label'), at('placeholder'), at('title'), ...Array.prototype.map.call(el.labels || [], (l) => l.textContent || '')]
+    return !/pass|pwd|code/i.test(names.join(' ')) && /^[A-Z]?[a-z]+(?: [A-Za-z]?[a-z]+)*$/.test(v)
+  }
   const values = new Set()
+  const own = new Set()
   const walk = (root, depth) => {
     if (!root || depth > 32) return
     for (const el of root.querySelectorAll('*')) {
       if (isSecret(el)) {
-        for (const v of [el.value, el.getAttribute('value')]) if (typeof v === 'string' && v) values.add(v)
+        for (const v of [el.value, el.getAttribute('value')]) if (typeof v === 'string' && v) (wordOnly(el, v) ? own : values).add(v)
       }
       walk(shadowOf(el), depth + 1)
       if (/^(iframe|frame|object)$/i.test(String(el.tagName || ''))) {
@@ -1522,7 +1498,7 @@ export function pageSecretValues(payload) {
     }
   }
   walk(document, 0)
-  return { ok: true, values: Array.from(values) }
+  return { ok: true, values: Array.from(values), own: Array.from(own) }
 }
 
 /**

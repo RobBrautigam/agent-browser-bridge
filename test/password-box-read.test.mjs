@@ -337,3 +337,75 @@ test('eval: a three-digit code is hidden in quotes, and a one-digit code hides n
     assert.deepEqual(await evalIn(ops, '({ rows: 3 })'), { rows: 3 })
   })
 })
+
+const box = (value, attrs = { type: 'password' }) => typed(attrs, value)
+const inPage = (boxes, extra, fn) => withPage(boxes, fn, { extra })
+
+test('a value is hidden in each spelling a page or a script gives it, in both reads', async () => {
+  for (const [value, text, rest] of [
+    ['abc/def9Q', '{"p":"abc\\/def9Q"}', 'def9Q'],
+    ['p\u00e4ssword9Q', '{"p":"p\\u00e4ssword9Q"}', 'ssword9Q'],
+    ['p\u00e4ssword9Q', 'p=p%c3%a4ssword9Q', 'ssword9Q'],
+    ['ab"cd9Q', 'data-s="{&quot;p&quot;:&quot;ab\\&quot;cd9Q&quot;}"', 'cd9Q'],
+    ['abc/def9Q', 'p=abc%2fdef9Q', 'def9Q'],
+    ["it's9Q", 'it&#39;s9Q and it&#x27;s9Q', 's9Q'],
+    ['a%25b9Q', 'raw a%25b9Q', 'b9Q'],
+    ['tail\\\\x9Q', JSON.stringify({ p: 'tail\\\\x9Q' }), 'x9Q'],
+  ]) {
+    await inPage([box(value)], `<script>${text}</script>`, async (ops) => {
+      const { content } = await html(ops)
+      assert.ok(!content.includes(rest) && content.includes('[hidden: password box]'), `html: ${text}`)
+      assert.ok(!String(await evalIn(ops, JSON.stringify(text))).includes(rest), `eval: ${text}`)
+    })
+  }
+})
+
+test('eval: an answer cut inside a value hides the longest start of any, and a half-written spelling with it', async () => {
+  const cut = async (boxes, tail) => {
+    let value
+    await withPage(boxes, async (ops) => { value = await evalIn(ops, `"x".repeat(${20000 - tail.length}) + ${JSON.stringify(tail)} + "more of it"`) })
+    return value.slice(-60)
+  }
+  for (const [boxes, tail] of [
+    [[box('zebra-long-pass'), box('hunterz9')], 'hunterz'],
+    [[box('abcd/efgh')], 'abcd%2'],
+    [[box('abcd\u00e4fgh')], 'abcd\\u00'],
+  ]) assert.ok((await cut(boxes, tail)).endsWith('xx[hidden: password box]...[truncated]'), `${tail}: ${await cut(boxes, tail)}`)
+})
+
+test('html: a three-digit code in quotes is hidden, and an attribute of the same digits is not', async () => {
+  await inPage([box('739', { type: 'text', name: 'otp' })], '<script>{"cvv":"739"}</script><img width="739"><i data-s="{&quot;c&quot;:&quot;739&quot;}">', async (ops) => {
+    const { content } = await html(ops)
+    assert.ok(content.includes('{"cvv":"[hidden: password box]"}') && content.includes('&quot;[hidden: password box]&quot;'), content)
+    assert.ok(content.includes('width="739"'), content)
+  })
+})
+
+test('an ordinary page is not damaged by what its boxes hold', async () => {
+  await withPage([box('1', { type: 'text', name: 'otp1' }), box('1', { type: 'text', autocomplete: 'one-time-code' }), box('2', { type: 'text', autocomplete: 'one-time-code' })], async (ops) => {
+    const got = await evalIn(ops, '({ "1": "a", "2": "b", "3": "c" })')
+    assert.deepEqual(Object.values(got).sort(), ['a', 'b', 'c'], 'every entry is still there')
+  })
+  await inPage([box('Title', { type: 'text', id: 'pin-draft-title', value: 'Title' })], '<h1>Title of the page</h1>', async (ops) => {
+    const { content } = await html(ops)
+    assert.ok(content.includes('<h1>Title of the page</h1>') && content.includes('value="[hidden: password box]"'), content)
+    assert.equal(await evalIn(ops, '"Title of the page"'), 'Title of the page')
+    assert.notEqual(await evalIn(ops, 'document.querySelectorAll("*")[0].value'), 'Title')
+  })
+  await inPage([box('password')], '<p>my password here</p>', async (ops) => {
+    const { content } = await html(ops)
+    assert.ok(content.includes('<input type="password">') && !content.includes('my password here'), content)
+    assert.ok(content.includes('[hidden: password box]') && !content.includes('[hidden: [hidden'), content)
+  })
+})
+
+test('a long value and a large page are read whole and in good time', async () => {
+  const long = Array.from({ length: 900 }, (_, i) => String.fromCharCode(97 + ((i * 7) % 26))).join('') + '/end9Q'
+  const boxes = [box(long), box('\\'.repeat(40) + 'x'), ...Array.from({ length: 30 }, (_, i) => box(`Secret-${i}-of-many`))]
+  await inPage(boxes, `<script>${JSON.stringify(long).replace('/', '\\/')}</script>${'\\'.repeat(3000)}${'<p>an ordinary line &amp; more</p>'.repeat(60000)}`, async (ops) => {
+    const started = Date.now()
+    const { content } = await html(ops)
+    assert.ok(!content.includes('end9Q'))
+    assert.ok(Date.now() - started < 5000, `${Date.now() - started} ms`)
+  })
+})

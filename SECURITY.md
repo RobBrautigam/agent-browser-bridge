@@ -214,9 +214,13 @@ therefore refused with `E_SECRET_FIELD` unless the agent session carries a
 
 - **Reading one.** What such a field holds is never returned: a snapshot marks
   it and gives no value, HTML comes back with `[hidden: password box]` in its
-  place, and so does an evaluated expression's answer or error. The limit: a
-  value under four characters inside a longer answer is hidden only where it is
-  three characters in double quotes. A screenshot
+  place, and so does an evaluated expression's answer or error, in any mix of
+  the spellings HTML, JSON and an address give a character. The limits: a
+  value under four characters inside a longer text is hidden only where it is
+  three characters in double quotes (in HTML, not an attribute of another
+  element, such as `width="739"`). An ordinary word in a box that only a name
+  such as `pin` makes one (`pin-draft-title`) is hidden as itself, not wherever
+  that word stands in the page. A screenshot
   is a picture of the page: a password the page shows as text is in it.
 
 What it does not defend, stated plainly:

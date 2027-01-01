@@ -43,6 +43,7 @@ import {
 } from './protocol.js'
 import { buildSnapshot, clearSnapshot, resolveRef, snapshotMeta } from './snapshot.js'
 import * as inject from './inject.js'
+import { hideSecrets, secretHider } from './secret-text.js'
 import { onTabRenewed, sortWindowsByAge } from './tab-ages.js'
 import * as tabGroups from './tab-groups.js'
 
@@ -528,7 +529,15 @@ async function readPage(args) {
   }
 
   if (format === 'html') {
-    return assertPageOk(await runInPage(tabId, inject.pageReadHtml, { maxChars, cursor, rules: SECRET_FIELD_RULES }), 'readPage html')
+    // The boxes are read on both sides of the page: one may be filled or emptied while it is read.
+    const held = await passwordBoxValues(tabId)
+    const got = assertPageOk(await runInPage(tabId, inject.pageReadHtml, { rules: SECRET_FIELD_RULES }), 'readPage html')
+    for (const v of (await passwordBoxValues(tabId).catch(() => ({ values: [] }))).values) held.values.add(v)
+    const html = secretHider(held.values, { html: true })(got.html)
+    const start = Math.min(cursor, html.length)
+    const content = html.slice(start, start + maxChars)
+    const end = start + content.length
+    return { ok: true, format: 'html', total: html.length, start, content, next: end < html.length ? end : null, url: got.url, title: got.title }
   }
   if (format === 'text') {
     return assertPageOk(await runInPage(tabId, inject.pageReadText, { maxChars, cursor }), 'readPage text')
@@ -2060,11 +2069,13 @@ async function evalJs(args) {
   assertNotRestricted(tab)
   const world = String((args && args.world) || 'MAIN').toUpperCase() === 'ISOLATED' ? 'ISOLATED' : 'MAIN'
 
-  const secrets = new Set(await passwordBoxValues(tabId))
+  const held = await passwordBoxValues(tabId)
   const hide = async (answer) => {
     // The expression may have navigated or closed the tab: then what was read before it stands.
-    for (const v of await passwordBoxValues(tabId).catch(() => [])) secrets.add(v)
-    return hideSecrets(answer, secrets)
+    const now = await passwordBoxValues(tabId).catch(() => ({ values: [], own: [] }))
+    for (const v of now.values) held.values.add(v)
+    for (const v of now.own) held.own.add(v)
+    return hideSecrets(answer, held)
   }
 
   let pageThrew = null
@@ -2114,58 +2125,8 @@ async function evalJs(args) {
 
 /** What the page's password boxes hold, read in the extension's world and never handed to a caller. */
 async function passwordBoxValues(tabId) {
-  const got = await runInPage(tabId, inject.pageSecretValues, { rules: SECRET_FIELD_RULES })
-  return assertPageOk(got, 'password box check').values || []
-}
-
-const HIDDEN = '[hidden: password box]'
-
-/**
- * An answer with every spelling of the given values taken out: a value that IS
- * one of them whatever its length, and one of four characters or more wherever
- * it stands inside a longer text (a shorter one is in every page).
- */
-function hideSecrets(answer, secrets) {
-  if (!secrets.size) return answer
-  const inside = new Set()
-  for (const v of secrets) {
-    if (v.length < 4) continue
-    const html = v.replace(/&/g, '&amp;')
-    for (const form of [v, html, html.replace(/"/g, '&quot;'), html.replace(/</g, '&lt;').replace(/>/g, '&gt;'),
-      html.replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'), JSON.stringify(v).slice(1, -1)]) inside.add(form)
-    const json = JSON.stringify(v).slice(1, -1)
-    const hex = (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')
-    inside.add(json.replace(/[<>&']/g, hex)).add(json.replace(/[<>&']/g, (c) => '\\u' + hex(c).slice(2).toUpperCase()))
-    try {
-      inside.add(encodeURIComponent(v)).add(new URLSearchParams([['', v]]).toString().slice(1))
-    } catch (_e) {
-      /* a lone surrogate has no encoded form */
-    }
-  }
-  // The longest first, so one box's value inside another's leaves no tail behind.
-  const forms = [...inside].sort((a, b) => b.length - a.length)
-  const CUT = '...[truncated]' // pageEval's own mark on a text it cut short, which can end inside a value
-  const half = (s) => {
-    if (!s.endsWith(CUT)) return s
-    const body = s.slice(0, -CUT.length)
-    for (const form of forms) {
-      for (let n = form.length - 1; n > 0; n -= 1) {
-        if (body.endsWith(form.slice(0, n))) return body.slice(0, -n) + HIDDEN + CUT
-      }
-    }
-    return s
-  }
-  // Three characters, a card's security code, are hidden inside a text where they stand in quotes.
-  const quoted = [...secrets].filter((v) => v.length === 3).map((v) => `"${v}"`)
-  const inText = (s) => quoted.reduce((t, q) => t.split(q).join(`"${HIDDEN}"`), forms.reduce((t, form) => t.split(form).join(HIDDEN), s))
-  const clean = (v) => {
-    if (typeof v === 'number') return String(v).length >= 4 && secrets.has(String(v)) ? HIDDEN : v
-    if (typeof v === 'string') return secrets.has(v) ? HIDDEN : half(inText(v))
-    if (Array.isArray(v)) return v.map(clean)
-    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [clean(k), clean(x)]))
-    return v
-  }
-  return clean(answer)
+  const got = assertPageOk(await runInPage(tabId, inject.pageSecretValues, { rules: SECRET_FIELD_RULES }), 'password box check')
+  return { values: new Set(got.values || []), own: new Set(got.own || []) }
 }
 
 /**
