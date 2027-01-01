@@ -38,10 +38,12 @@ import {
   RICH_TEXT,
   richVerdict,
   sanitizeRichHtml,
+  SECRET_FIELD_RULES,
   secretFieldVerdict,
 } from './protocol.js'
 import { buildSnapshot, clearSnapshot, resolveRef, snapshotMeta } from './snapshot.js'
 import * as inject from './inject.js'
+import { hideSecrets, secretHider } from './secret-text.js'
 import { onTabRenewed, sortWindowsByAge } from './tab-ages.js'
 import * as tabGroups from './tab-groups.js'
 
@@ -527,7 +529,15 @@ async function readPage(args) {
   }
 
   if (format === 'html') {
-    return assertPageOk(await runInPage(tabId, inject.pageReadHtml, { maxChars, cursor }), 'readPage html')
+    // The boxes are read on both sides of the page: one may be filled or emptied while it is read.
+    const held = await passwordBoxValues(tabId)
+    const got = assertPageOk(await runInPage(tabId, inject.pageReadHtml, { rules: SECRET_FIELD_RULES }), 'readPage html')
+    for (const v of (await passwordBoxValues(tabId).catch(() => ({ values: [] }))).values) held.values.add(v)
+    const html = secretHider(held.values, { html: true })(got.html)
+    const start = Math.min(cursor, html.length)
+    const content = html.slice(start, start + maxChars)
+    const end = start + content.length
+    return { ok: true, format: 'html', total: html.length, start, content, next: end < html.length ? end : null, url: got.url, title: got.title }
   }
   if (format === 'text') {
     return assertPageOk(await runInPage(tabId, inject.pageReadText, { maxChars, cursor }), 'readPage text')
@@ -1374,7 +1384,10 @@ async function fill(args) {
       value,
       blurAfter: !!(args && args.blurAfter),
     })
-    return { ...assertPageOk(result, 'fill'), tier: 1, mode: 'set', ...secret }
+    const filled = { ...assertPageOk(result, 'fill'), tier: 1, mode: 'set', ...secret }
+    // The page function knows a password box by its type alone; the guard's
+    // verdict also knows one that is showing its text.
+    return 'receipt' in secret ? { ...filled, value: null, masked: true } : filled
   }
 
   if (mode !== 'type') throw new OpError(ERR.BAD_REQUEST, `Unknown mode "${mode}". Use "set", "type" or "${RICH_TEXT.MODE}".`)
@@ -2039,6 +2052,12 @@ function bytesToBase64(bytes) {
  *      reachable at all when tier 1 is refused.
  *
  * Arming is the broker's gate, not this module's.
+ *
+ * What a password box holds is taken out of the answer, and out of an error's
+ * words, on both paths. The boxes are read before the expression runs (it may
+ * empty one) and after it (it may fill one). An expression that rebuilds the
+ * value in another form (reversed, split into letters) is not caught: this
+ * closes the read nobody meant, and arming stays the gate for the rest.
  */
 async function evalJs(args) {
   const expression = args ? args.expression : null
@@ -2050,11 +2069,20 @@ async function evalJs(args) {
   assertNotRestricted(tab)
   const world = String((args && args.world) || 'MAIN').toUpperCase() === 'ISOLATED' ? 'ISOLATED' : 'MAIN'
 
+  const held = await passwordBoxValues(tabId)
+  const hide = async (answer) => {
+    // The expression may have navigated or closed the tab: then what was read before it stands.
+    const now = await passwordBoxValues(tabId).catch(() => ({ values: [], own: [] }))
+    for (const v of now.values) held.values.add(v)
+    for (const v of now.own) held.own.add(v)
+    return hideSecrets(answer, held)
+  }
+
   let pageThrew = null
   let mainWorldFailure = null
   try {
     const r = await runInPage(tabId, inject.pageEval, { source: expression }, { world })
-    if (r && r.ok) return { ok: true, value: r.value, type: r.type, via: 'scripting', world, tier: 1 }
+    if (r && r.ok) return { ok: true, value: await hide(r.value), type: r.type, via: 'scripting', world, tier: 1 }
     if (r && r.reason === 'threw') pageThrew = r.error
     else mainWorldFailure = (r && r.error) || 'the page CSP blocked eval in the MAIN world'
   } catch (err) {
@@ -2066,7 +2094,7 @@ async function evalJs(args) {
 
   // The expression ran and threw. That is the caller's result, not a reason to
   // escalate: running it again through CDP would throw exactly the same way.
-  if (pageThrew) throw new OpError(ERR.EXT_ERROR, `Expression threw: ${pageThrew}`)
+  if (pageThrew) throw new OpError(ERR.EXT_ERROR, `Expression threw: ${await hide(pageThrew)}`)
 
   if (!debuggerAvailable()) {
     throw unsupported(`Evaluation in the MAIN world failed (${mainWorldFailure}).`)
@@ -2082,7 +2110,7 @@ async function evalJs(args) {
     if (r && r.exceptionDetails) {
       const text = r.exceptionDetails.text || ''
       const desc = (r.exceptionDetails.exception && r.exceptionDetails.exception.description) || ''
-      throw new OpError(ERR.EXT_ERROR, `Expression threw: ${text} ${desc}`.trim())
+      throw new OpError(ERR.EXT_ERROR, `Expression threw: ${await hide(`${text} ${desc}`)}`.trim())
     }
     if (r && r.result && r.result.value === undefined && r.result.type === 'object') {
       // Not serializable by value; take the description rather than nothing.
@@ -2092,7 +2120,13 @@ async function evalJs(args) {
     return { value: r && r.result ? (r.result.value ?? null) : null, type: r && r.result ? r.result.type : 'undefined', serialized: true }
   })
 
-  return { ok: true, ...result, via: 'cdp', world: 'MAIN', tier: 2, cspFallback: true }
+  return { ok: true, ...result, value: await hide(result.value), via: 'cdp', world: 'MAIN', tier: 2, cspFallback: true }
+}
+
+/** What the page's password boxes hold, read in the extension's world and never handed to a caller. */
+async function passwordBoxValues(tabId) {
+  const got = assertPageOk(await runInPage(tabId, inject.pageSecretValues, { rules: SECRET_FIELD_RULES }), 'password box check')
+  return { values: new Set(got.values || []), own: new Set(got.own || []) }
 }
 
 /**

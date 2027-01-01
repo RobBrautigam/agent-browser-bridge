@@ -212,10 +212,24 @@ therefore refused with `E_SECRET_FIELD` unless the agent session carries a
   itself. The audit line records the receipt's file name, never its path or
   contents.
 
+- **Reading one.** What such a field holds is never returned: a snapshot marks
+  it and gives no value, HTML comes back with `[hidden: password box]` in its
+  place, and so does an evaluated expression's answer or error, in any mix of
+  the spellings HTML, JSON and an address give a character, up to four inside
+  one another (JSON in JSON in an attribute is three). Where a text is built so
+  that this cannot be checked in bounded time, none of it is given. The limits: a
+  value under four characters inside a longer text is hidden only where it is
+  three characters in double quotes (in HTML, not an attribute of another
+  element, such as `width="739"`). An ordinary word in a box that only a name
+  such as `pin` makes one (`pin-draft-title`) is hidden as itself, not wherever
+  that word stands in the page. A screenshot
+  is a picture of the page: a password the page shows as text is in it.
+
 What it does not defend, stated plainly:
 
 - **An armed profile.** `browser_eval_js` runs arbitrary JavaScript, which can
-  set any field. Arming is its own human-gated step; keep `bridge_arm` off
+  set any field, and can hand back a field's value rebuilt in another form
+  (reversed, split into letters), which is not recognized. Arming is its own human-gated step; keep `bridge_arm` off
   every auto-approve list.
 - **An agent that can write files.** The broker believes any `.md` file in the
   folder that carries the line, and a receipt never expires. An agent with

@@ -1005,6 +1005,17 @@ const SECRET_PHRASES = Object.freeze([
   /\bauth(?:entication)? code\b/,
 ])
 
+/**
+ * The same rules as plain data, for the page functions that READ: they are
+ * recompiled inside the page and can call nothing here, so the rules travel
+ * to them as an argument (extension/lib/inject.js, `rules`).
+ */
+export const SECRET_FIELD_RULES = Object.freeze({
+  autocomplete: SECRET_AUTOCOMPLETE,
+  words: Object.freeze([...SECRET_WORDS]),
+  phrases: Object.freeze(SECRET_PHRASES.map((rx) => rx.source)),
+})
+
 /** "newPassword", "user_pwd" and "One-time code" become lowercase words. */
 function fieldWords(text) {
   return String(text || '')

@@ -11,6 +11,29 @@ replaces the one-time steps in the earlier entries.
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-31
+
+### Security
+
+- What is in a password or one-time-code box is never returned by a read. The
+  snapshot already left out the live value of a `type="password"` input. It now
+  also leaves out the box's `value` attribute (which stood in for a missing
+  label), and knows a box that a "show password" button turned into text, by
+  the password guard's own rules (`SECRET_FIELD_RULES`). `browser_read_page`
+  with format `html` hides the value in the box's tag and anywhere else in the
+  page. `browser_eval_js` hides it in the answer and in an error's words, on
+  both of its paths. `browser_fill` no longer repeats it for a box showing its
+  text. One matcher (`extension/lib/secret-text.js`) undoes up to four of the
+  writings HTML, JSON and an address put on a character, one inside another, so
+  a mix of them is hidden too, and an answer cut short inside a value keeps no
+  part of it. Its work is counted: a text built to be slow to check comes back
+  as one line that says so, with nothing of the text in it.
+
+### Upgrading
+
+- A pull, then a reload of the extension in each profile (`npm run reload`):
+  the reads run in the extension, and the broker's code is unchanged.
+
 ## [1.7.1] - 2026-12-25
 
 ### Security
