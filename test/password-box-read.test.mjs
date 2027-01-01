@@ -304,7 +304,7 @@ test('a form\'s own encoding and a script\'s \\u form are hidden in both reads',
   for (const text of spelled) {
     await withPage([typed({ type: 'password' }, value)], async (ops) => {
       assert.ok(!(await html(ops)).content.includes(text.replace('p=', '')), text)
-      assert.ok(!String(await evalIn(ops, JSON.stringify(text))).includes('word'), text)
+      assert.ok(!String(await evalIn(ops, JSON.stringify(text))).includes('my'), text)
     }, { extra: `<script>${text}</script>` })
   }
 })
